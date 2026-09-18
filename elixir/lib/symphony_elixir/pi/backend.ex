@@ -9,7 +9,7 @@ defmodule SymphonyElixir.Pi.Backend do
 
   @behaviour SymphonyElixir.AgentBackend
 
-  alias SymphonyElixir.{Config, Pi.Rpc, Pi.TrackerBridge}
+  alias SymphonyElixir.{Config, ModelPolicy, Pi.Rpc, Pi.TrackerBridge}
 
   @receipt_schema_version 1
   @stderr_tail_bytes 8_192
@@ -27,7 +27,11 @@ defmodule SymphonyElixir.Pi.Backend do
           rpc: Rpc.session(),
           session_id: String.t() | nil,
           session_state: map(),
-          tracker_bridge: TrackerBridge.session() | nil
+          tracker_bridge: TrackerBridge.session() | nil,
+          model_selection: ModelPolicy.selection() | nil,
+          model_selection_receipt_path: Path.t() | nil,
+          model_attestation_receipt_path: Path.t() | nil,
+          config_snapshot: SymphonyElixir.Config.Schema.t()
         }
 
   @impl true
@@ -43,7 +47,8 @@ defmodule SymphonyElixir.Pi.Backend do
   end
 
   defp start_local_session(workspace, opts) do
-    config = Config.settings!()
+    config = Keyword.get(opts, :config_snapshot, Config.settings!())
+    backend_command = Keyword.get(opts, :backend_command) || config.pi.command
     stderr_path = Path.join(workspace, ".symphony/pi-rpc.stderr.log")
     bridge_opts = Keyword.get(opts, :tracker_bridge_opts, [])
 
@@ -53,7 +58,9 @@ defmodule SymphonyElixir.Pi.Backend do
           workspace,
           config,
           stderr_path,
-          tracker_bridge
+          tracker_bridge,
+          backend_command,
+          opts
         )
 
       {:error, _reason} = error ->
@@ -61,10 +68,25 @@ defmodule SymphonyElixir.Pi.Backend do
     end
   end
 
-  defp start_local_session_with_bridge(workspace, config, stderr_path, tracker_bridge) do
+  defp start_local_session_with_bridge(
+         workspace,
+         config,
+         stderr_path,
+         tracker_bridge,
+         backend_command,
+         opts
+       ) do
     case prepare_pi_isolation(workspace) do
       {:ok, isolation} ->
-        start_rpc_session(workspace, config, stderr_path, tracker_bridge, isolation)
+        start_rpc_session(
+          workspace,
+          config,
+          stderr_path,
+          tracker_bridge,
+          isolation,
+          backend_command,
+          opts
+        )
 
       {:error, _reason} = error ->
         TrackerBridge.stop(tracker_bridge)
@@ -72,52 +94,88 @@ defmodule SymphonyElixir.Pi.Backend do
     end
   end
 
-  defp start_rpc_session(workspace, config, stderr_path, tracker_bridge, isolation) do
+  defp start_rpc_session(
+         workspace,
+         config,
+         stderr_path,
+         tracker_bridge,
+         isolation,
+         backend_command,
+         opts
+       ) do
     rpc_opts = [
       stderr_path: stderr_path,
       env:
-        pi_secret_port_env() ++
+        [
+          {~c"SYMPHONY_MODEL_CATALOG_SHA256_PIN", false},
+          {~c"SYMPHONY_MODEL_POLICY_SHA256_PIN", false}
+        ] ++
+          pi_secret_port_env() ++
           tracker_secret_port_env(config) ++
           pi_isolation_environment(isolation) ++
           tracker_bridge_environment(tracker_bridge)
     ]
 
-    command = pi_command(config.pi.command, isolation, tracker_bridge)
+    model_selection = Keyword.get(opts, :model_selection)
 
-    case Rpc.start(workspace, command, rpc_opts) do
-      {:ok, rpc} ->
-        initialize_session(rpc, config, tracker_bridge)
-
+    with {:ok, command} <- pi_command(backend_command, isolation, tracker_bridge, model_selection),
+         {:ok, launch_command} <-
+           isolate_pi_command(command, workspace, config, model_policy_selection(config, model_selection)),
+         {:ok, rpc} <- Rpc.start(workspace, launch_command, rpc_opts) do
+      initialize_session(rpc, config, tracker_bridge, model_selection, opts)
+    else
       {:error, _reason} = error ->
         TrackerBridge.stop(tracker_bridge)
         error
     end
   end
 
-  defp initialize_session(rpc, config, tracker_bridge) do
+  defp initialize_session(rpc, config, tracker_bridge, model_selection, opts) do
     case Rpc.request(rpc, "get_state", %{}, timeout_ms: config.codex.read_timeout_ms) do
       {:ok, response} ->
-        case session_id_from_state(response) do
-          session_id when is_binary(session_id) ->
-            {:ok,
-             %{
-               rpc: rpc,
-               session_id: session_id,
-               session_state: Map.get(response, "data", %{}),
-               tracker_bridge: tracker_bridge
-             }}
+        selection_receipt_path = Keyword.get(opts, :model_selection_receipt_path)
 
-          _ ->
-            Rpc.close(rpc)
-            TrackerBridge.stop(tracker_bridge)
+        with session_id when is_binary(session_id) <- session_id_from_state(response),
+             {:ok, actual_selection} <- validate_model_selection(response, model_selection),
+             {:ok, attestation_receipt_path} <-
+               ModelPolicy.persist_backend_attestation(
+                 selection_receipt_path,
+                 :pi,
+                 model_selection,
+                 actual_selection,
+                 pi_attested_runtime(rpc, config),
+                 config
+               ) do
+          {:ok,
+           %{
+             rpc: rpc,
+             session_id: session_id,
+             session_state: Map.get(response, "data", %{}),
+             tracker_bridge: tracker_bridge,
+             model_selection: model_selection,
+             model_selection_receipt_path: selection_receipt_path,
+             model_attestation_receipt_path: attestation_receipt_path,
+             config_snapshot: config
+           }}
+        else
+          nil ->
+            close_failed_session(rpc, tracker_bridge)
             {:error, {:invalid_session_state, :missing_session_id}}
+
+          {:error, reason} ->
+            close_failed_session(rpc, tracker_bridge)
+            {:error, reason}
         end
 
       {:error, reason} ->
-        Rpc.close(rpc)
-        TrackerBridge.stop(tracker_bridge)
+        close_failed_session(rpc, tracker_bridge)
         {:error, reason}
     end
+  end
+
+  defp close_failed_session(rpc, tracker_bridge) do
+    Rpc.close(rpc)
+    TrackerBridge.stop(tracker_bridge)
   end
 
   @impl true
@@ -127,14 +185,17 @@ defmodule SymphonyElixir.Pi.Backend do
           rpc: rpc,
           session_id: session_id,
           session_state: session_state,
-          tracker_bridge: tracker_bridge
+          tracker_bridge: tracker_bridge,
+          model_selection: session_model_selection,
+          model_selection_receipt_path: model_selection_receipt_path,
+          model_attestation_receipt_path: model_attestation_receipt_path,
+          config_snapshot: config
         },
         prompt,
         issue,
         opts
       )
       when is_binary(prompt) and is_map(issue) do
-    config = Config.settings!()
     on_message = Keyword.get(opts, :on_message, &default_on_message/1)
     timeout_ms = Keyword.get(opts, :timeout_ms, config.codex.turn_timeout_ms)
     session_name = "#{issue.identifier}: #{issue.title}"
@@ -145,7 +206,11 @@ defmodule SymphonyElixir.Pi.Backend do
       issue: issue,
       on_event: fn event -> emit_event(on_message, event) end,
       on_message: on_message,
-      opts: opts,
+      opts:
+        opts
+        |> Keyword.put(:model_selection, session_model_selection)
+        |> Keyword.put(:model_selection_receipt_path, model_selection_receipt_path)
+        |> Keyword.put(:model_attestation_receipt_path, model_attestation_receipt_path),
       proof: proof,
       rpc: rpc,
       started_at: DateTime.utc_now(),
@@ -162,6 +227,7 @@ defmodule SymphonyElixir.Pi.Backend do
               session_id: session_id,
               attempt_receipt_index: normalized_receipt_index(opts[:attempt], 0),
               turn_receipt_index: normalized_receipt_index(opts[:turn_number], 1),
+              model_attestation_receipt_path: model_attestation_receipt_path,
               timestamp: context.started_at,
               backend: :pi
             },
@@ -496,6 +562,9 @@ defmodule SymphonyElixir.Pi.Backend do
         "pid" => context.proof.backend_process_pid,
         "stderr_path" => context.proof.stderr_path
       },
+      "model_selection" => ModelPolicy.receipt_selection(context.opts[:model_selection]),
+      "model_selection_receipt_path" => context.opts[:model_selection_receipt_path],
+      "model_attestation_receipt_path" => context.opts[:model_attestation_receipt_path],
       "stderr_tail" => stderr_tail(context.rpc.stderr_path),
       "details" => details
     }
@@ -548,21 +617,29 @@ defmodule SymphonyElixir.Pi.Backend do
   defp prepare_pi_isolation(workspace) when is_binary(workspace) do
     agent_dir = Path.join(workspace, ".symphony/pi-agent")
     session_dir = Path.join(workspace, ".symphony/pi-session")
+    temporary_dir = Path.join(workspace, ".symphony/pi-tmp")
 
     with :ok <- File.mkdir_p(agent_dir),
          :ok <- File.mkdir_p(session_dir),
+         :ok <- File.mkdir_p(temporary_dir),
          :ok <- File.chmod(agent_dir, 0o700),
-         :ok <- File.chmod(session_dir, 0o700) do
-      {:ok, %{agent_dir: agent_dir, session_dir: session_dir}}
+         :ok <- File.chmod(session_dir, 0o700),
+         :ok <- File.chmod(temporary_dir, 0o700) do
+      {:ok, %{agent_dir: agent_dir, session_dir: session_dir, temporary_dir: temporary_dir}}
     end
   rescue
     error in [ArgumentError, File.Error] -> {:error, error}
   end
 
-  defp pi_isolation_environment(%{agent_dir: agent_dir, session_dir: session_dir}) do
+  defp pi_isolation_environment(%{
+         agent_dir: agent_dir,
+         session_dir: session_dir,
+         temporary_dir: temporary_dir
+       }) do
     [
       {~c"PI_CODING_AGENT_DIR", String.to_charlist(agent_dir)},
-      {~c"PI_CODING_AGENT_SESSION_DIR", String.to_charlist(session_dir)}
+      {~c"PI_CODING_AGENT_SESSION_DIR", String.to_charlist(session_dir)},
+      {~c"TMPDIR", String.to_charlist(temporary_dir)}
     ]
   end
 
@@ -573,18 +650,99 @@ defmodule SymphonyElixir.Pi.Backend do
     |> Enum.map(&{String.to_charlist(&1), false})
   end
 
-  defp pi_command(command, isolation, tracker_bridge) do
-    isolation_flags =
-      ["--session-dir", shell_escape(isolation.session_dir) | @pi_isolation_flags]
-      |> Enum.join(" ")
+  defp pi_command(command, isolation, tracker_bridge, model_selection) do
+    if model_selection &&
+         Regex.match?(~r/(?:^|\s)--(?:provider|model|thinking)(?:=|\s)/u, command) do
+      {:error, {:model_pinned_in_backend_command, :pi}}
+    else
+      isolation_flags =
+        ["--session-dir", shell_escape(isolation.session_dir) | @pi_isolation_flags]
+        |> Enum.join(" ")
 
-    extension_flag =
-      case tracker_bridge do
-        %{extension_path: extension_path} -> " --extension " <> shell_escape(extension_path)
-        _ -> ""
-      end
+      extension_flag =
+        case tracker_bridge do
+          %{extension_path: extension_path} -> " --extension " <> shell_escape(extension_path)
+          _ -> ""
+        end
 
-    command <> " " <> isolation_flags <> extension_flag
+      model_flags = pi_model_flags(model_selection)
+      {:ok, command <> " " <> isolation_flags <> extension_flag <> model_flags}
+    end
+  end
+
+  defp model_policy_selection(%{model_policy: %{enabled: true}}, selection) when is_map(selection),
+    do: selection
+
+  defp model_policy_selection(_config, _selection), do: nil
+
+  defp isolate_pi_command(command, _workspace, _config, nil), do: {:ok, command}
+
+  defp isolate_pi_command(command, workspace, config, %{}) do
+    evidence_directory = ModelPolicy.receipt_directory(config) |> Path.expand()
+
+    with bwrap when is_binary(bwrap) <- System.find_executable("bwrap"),
+         true <- File.dir?(evidence_directory) do
+      wrapped =
+        [
+          shell_escape(bwrap),
+          "--die-with-parent",
+          "--new-session",
+          "--unshare-pid",
+          "--ro-bind / /",
+          "--dev-bind /dev /dev",
+          "--proc /proc",
+          "--bind #{shell_escape(workspace)} #{shell_escape(workspace)}",
+          "--tmpfs #{shell_escape(evidence_directory)}",
+          "--chdir #{shell_escape(workspace)}",
+          "/bin/bash -lc #{shell_escape("exec #{command}")}"
+        ]
+        |> Enum.join(" ")
+
+      {:ok, wrapped}
+    else
+      nil -> {:error, {:model_policy_evidence_isolation_unavailable, :pi, "bwrap"}}
+      false -> {:error, {:model_policy_evidence_directory_missing, evidence_directory}}
+    end
+  end
+
+  defp pi_attested_runtime(rpc, config) do
+    %{
+      command: rpc.command,
+      evidence_isolation: "bubblewrap-host-read-only-workspace-read-write-v1",
+      isolation_flags: @pi_isolation_flags,
+      read_timeout_ms: config.codex.read_timeout_ms,
+      turn_timeout_ms: config.codex.turn_timeout_ms
+    }
+  end
+
+  defp pi_model_flags(nil), do: ""
+
+  defp pi_model_flags(%{provider: provider, model: model, reasoning: reasoning}) do
+    " --provider #{shell_escape(provider)} --model #{shell_escape(model)} --thinking #{shell_escape(reasoning)}"
+  end
+
+  defp validate_model_selection(_response, nil), do: {:ok, nil}
+
+  defp validate_model_selection(
+         %{
+           "data" => %{
+             "model" => %{"id" => model, "provider" => provider},
+             "thinkingLevel" => reasoning
+           }
+         },
+         %{provider: provider, model: model, reasoning: reasoning}
+       ) do
+    {:ok, %{provider: provider, model: model, reasoning: reasoning}}
+  end
+
+  defp validate_model_selection(response, selection) do
+    actual = %{
+      provider: get_in(response, ["data", "model", "provider"]),
+      model: get_in(response, ["data", "model", "id"]),
+      reasoning: get_in(response, ["data", "thinkingLevel"])
+    }
+
+    {:error, {:model_selection_mismatch, selection, actual}}
   end
 
   defp tracker_bridge_environment(%{environment: environment}) when is_list(environment),

@@ -603,7 +603,7 @@ defmodule SymphonyElixir.Jira.AdapterTest do
     )
 
     if Process.whereis(SymphonyElixir.WorkflowStore) do
-      assert :ok = SymphonyElixir.WorkflowStore.force_reload()
+      assert :ok = force_workflow_reload_for_test()
     end
   end
 end

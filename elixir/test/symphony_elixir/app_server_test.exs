@@ -1,6 +1,9 @@
 defmodule SymphonyElixir.AppServerTest do
   use SymphonyElixir.TestSupport
 
+  alias SymphonyElixir.Config.Schema
+  alias SymphonyElixir.ModelPolicy
+
   test "app server rejects the workspace root and paths outside workspace root" do
     test_root =
       Path.join(
@@ -160,6 +163,259 @@ defmodule SymphonyElixir.AppServerTest do
       )
 
       assert {:error, :turn_timeout} = AppServer.run(workspace, "silent turn", issue)
+    after
+      File.rm_rf(test_root)
+    end
+  end
+
+  test "pins one model selection at Codex thread and turn startup" do
+    test_root =
+      Path.join(
+        System.tmp_dir!(),
+        "symphony-elixir-app-server-model-policy-#{System.unique_integer([:positive])}"
+      )
+
+    try do
+      workspace_root = Path.join(test_root, "workspaces")
+      workspace = Path.join(workspace_root, "MT-MODEL")
+      codex_binary = Path.join(test_root, "fake-codex")
+      trace_file = Path.join(test_root, "codex-model-policy.trace")
+      previous_trace = System.get_env("SYMP_TEST_CODEX_MODEL_TRACE")
+
+      on_exit(fn -> restore_env("SYMP_TEST_CODEX_MODEL_TRACE", previous_trace) end)
+      System.put_env("SYMP_TEST_CODEX_MODEL_TRACE", trace_file)
+      File.mkdir_p!(workspace)
+
+      File.write!(codex_binary, """
+      #!/bin/sh
+      trace_file="$SYMP_TEST_CODEX_MODEL_TRACE"
+      count=0
+      while IFS= read -r line; do
+        count=$((count + 1))
+        printf '%s\\n' "$line" >> "$trace_file"
+        case "$count" in
+          1) printf '%s\\n' '{"id":1,"result":{}}' ;;
+          2) ;;
+          3) printf '%s\\n' '{"id":2,"result":{"thread":{"id":"thread-model"},"modelProvider":"openai-codex","model":"gpt-5.6-sol","reasoningEffort":"xhigh"}}' ;;
+          4)
+            printf '%s\\n' '{"id":3,"result":{"turn":{"id":"turn-model"}}}'
+            printf '%s\\n' '{"method":"turn/completed"}'
+            exit 0
+            ;;
+          *) exit 25 ;;
+        esac
+      done
+      """)
+
+      File.chmod!(codex_binary, 0o755)
+
+      write_workflow_file!(Workflow.workflow_file_path(),
+        workspace_root: workspace_root,
+        codex_command: "#{codex_binary} app-server"
+      )
+
+      issue = %Issue{
+        id: "issue-model-policy",
+        identifier: "MT-MODEL",
+        title: "Pinned model",
+        state: "Rework"
+      }
+
+      selection = %{
+        tier: "escalation",
+        provider: "openai-codex",
+        model: "gpt-5.6-sol",
+        reasoning: "xhigh"
+      }
+
+      on_message = fn message -> send(self(), {:codex_message, message}) end
+
+      assert {:ok, _result} =
+               AppServer.run(workspace, "Use the pinned model", issue,
+                 model_selection: selection,
+                 model_selection_receipt_path: "/evidence/model-selection.json",
+                 on_message: on_message
+               )
+
+      messages =
+        trace_file
+        |> File.stream!()
+        |> Enum.map(&Jason.decode!/1)
+
+      thread_start = Enum.find(messages, &(&1["method"] == "thread/start"))
+      turn_start = Enum.find(messages, &(&1["method"] == "turn/start"))
+
+      assert thread_start["params"]["model"] == "gpt-5.6-sol"
+      assert thread_start["params"]["modelProvider"] == "openai-codex"
+      assert thread_start["params"]["config"]["model_reasoning_effort"] == "xhigh"
+      assert turn_start["params"]["model"] == "gpt-5.6-sol"
+      assert turn_start["params"]["effort"] == "xhigh"
+
+      assert_receive {:codex_message,
+                      %{
+                        event: :session_started,
+                        model_selection: ^selection,
+                        model_selection_receipt_path: "/evidence/model-selection.json",
+                        model: %{"id" => "gpt-5.6-sol", "provider" => "openai-codex"},
+                        thinking_level: "xhigh"
+                      }}
+    after
+      File.rm_rf(test_root)
+    end
+  end
+
+  test "codex backend attestation is durably receipted before the first turn" do
+    test_root =
+      Path.join(
+        System.tmp_dir!(),
+        "symphony-elixir-app-server-attestation-#{System.unique_integer([:positive])}"
+      )
+
+    try do
+      workspace_root = Path.join(test_root, "workspaces")
+      workspace = Path.join(workspace_root, "MT-ATTEST")
+      codex_binary = Path.join(test_root, "fake-codex")
+      File.mkdir_p!(workspace)
+
+      File.write!(codex_binary, """
+      #!/bin/sh
+      count=0
+      while IFS= read -r _line; do
+        count=$((count + 1))
+        case "$count" in
+          1) printf '%s\\n' '{"id":1,"result":{}}' ;;
+          2) ;;
+          3) printf '%s\\n' '{"id":2,"result":{"thread":{"id":"thread-attest"},"modelProvider":"openai-codex","model":"gpt-attested","reasoningEffort":"high"}}' ;;
+          4)
+            printf '%s\\n' '{"id":3,"result":{"turn":{"id":"turn-attest"}}}'
+            printf '%s\\n' '{"method":"turn/completed"}'
+            exit 0
+            ;;
+          *) exit 0 ;;
+        esac
+      done
+      """)
+
+      File.chmod!(codex_binary, 0o755)
+      write_workflow_file!(Workflow.workflow_file_path(), workspace_root: workspace_root, codex_command: "#{codex_binary} app-server")
+      config = Config.settings!()
+
+      config = %{
+        config
+        | model_policy: %Schema.ModelPolicy{
+            enabled: true,
+            catalog_path: "unused.json",
+            catalog_sha256: String.duplicate("a", 64),
+            baseline_tier: "baseline",
+            escalation_tier: "escalation",
+            baseline_states: ["todo"],
+            promotion_states: ["rework"]
+          }
+      }
+
+      issue = %Issue{id: "issue-attest", identifier: "MT-ATTEST", title: "Attest", state: "Todo"}
+      selection = %{tier: "baseline", provider: "openai-codex", model: "gpt-attested", reasoning: "high"}
+
+      assert {:ok, selection_receipt_path} =
+               ModelPolicy.persist_selection_receipt(workspace, issue, nil, selection, config)
+
+      assert {:ok, _result} =
+               AppServer.run(workspace, "Run with attestation", issue,
+                 config_snapshot: config,
+                 backend_command: "#{codex_binary} app-server",
+                 model_selection: selection,
+                 model_selection_receipt_path: selection_receipt_path
+               )
+
+      [attestation_path] =
+        Path.wildcard(Path.join(workspace_root, ".symphony/model-selection-receipts/*-attestation-*.json"))
+
+      attestation = attestation_path |> File.read!() |> Jason.decode!()
+      assert attestation["backend"] == "codex"
+      assert attestation["selection"]["model"] == "gpt-attested"
+
+      assert attestation["actual"] == %{
+               "provider" => "openai-codex",
+               "model" => "gpt-attested",
+               "reasoning" => "high"
+             }
+
+      assert attestation["runtime"]["command"] == "#{codex_binary} app-server"
+    after
+      File.rm_rf(test_root)
+    end
+  end
+
+  test "app server rejects a provider-divergent effective model before starting a turn" do
+    test_root =
+      Path.join(
+        System.tmp_dir!(),
+        "symphony-elixir-app-server-model-mismatch-#{System.unique_integer([:positive])}"
+      )
+
+    try do
+      workspace_root = Path.join(test_root, "workspaces")
+      workspace = Path.join(workspace_root, "MT-MISMATCH")
+      codex_binary = Path.join(test_root, "fake-codex")
+      trace_file = Path.join(test_root, "codex-model-mismatch.trace")
+      previous_trace = System.get_env("SYMP_TEST_CODEX_MODEL_MISMATCH_TRACE")
+
+      on_exit(fn ->
+        restore_env("SYMP_TEST_CODEX_MODEL_MISMATCH_TRACE", previous_trace)
+      end)
+
+      System.put_env("SYMP_TEST_CODEX_MODEL_MISMATCH_TRACE", trace_file)
+      File.mkdir_p!(workspace)
+
+      File.write!(codex_binary, """
+      #!/bin/sh
+      trace_file="$SYMP_TEST_CODEX_MODEL_MISMATCH_TRACE"
+      count=0
+      while IFS= read -r line; do
+        count=$((count + 1))
+        printf '%s\\n' "$line" >> "$trace_file"
+        case "$count" in
+          1) printf '%s\\n' '{"id":1,"result":{}}' ;;
+          2) ;;
+          3)
+            printf '%s\\n' '{"id":2,"result":{"thread":{"id":"thread-mismatch"},"modelProvider":"other-provider","model":"gpt-5.6-sol","reasoningEffort":"xhigh"}}'
+            ;;
+          *) exit 26 ;;
+        esac
+      done
+      """)
+
+      File.chmod!(codex_binary, 0o755)
+
+      write_workflow_file!(Workflow.workflow_file_path(),
+        workspace_root: workspace_root,
+        codex_command: "#{codex_binary} app-server"
+      )
+
+      issue = %Issue{
+        id: "issue-model-mismatch",
+        identifier: "MT-MISMATCH",
+        title: "Reject provider drift",
+        state: "Rework"
+      }
+
+      selection = %{
+        tier: "escalation",
+        provider: "openai-codex",
+        model: "gpt-5.6-sol",
+        reasoning: "xhigh"
+      }
+
+      assert {:error,
+              {:model_selection_mismatch, ^selection,
+               %{
+                 provider: "other-provider",
+                 model: "gpt-5.6-sol",
+                 reasoning: "xhigh"
+               }}} = AppServer.run(workspace, "Do not run", issue, model_selection: selection)
+
+      messages = trace_file |> File.stream!() |> Enum.map(&Jason.decode!/1)
+      refute Enum.any?(messages, &(&1["method"] == "turn/start"))
     after
       File.rm_rf(test_root)
     end

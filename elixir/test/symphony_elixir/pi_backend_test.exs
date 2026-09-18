@@ -1,7 +1,8 @@
 defmodule SymphonyElixir.Pi.BackendTest do
   use SymphonyElixir.TestSupport
 
-  alias SymphonyElixir.{AgentBackend, Config.Schema}
+  alias SymphonyElixir.{AgentBackend, Config}
+  alias SymphonyElixir.Config.Schema
   alias SymphonyElixir.Pi.Backend
 
   test "resolves known backends and rejects invalid selectors" do
@@ -9,6 +10,36 @@ defmodule SymphonyElixir.Pi.BackendTest do
     assert {:ok, Backend} = AgentBackend.resolve(:pi)
     assert {:error, {:unsupported_backend, "unknown"}} = AgentBackend.resolve("unknown")
     assert {:error, {:invalid_backend, 123}} = AgentBackend.resolve(123)
+  end
+
+  test "uses the validated attempt snapshot when workflow command hot-reloads before launch" do
+    test_root = Path.join(System.tmp_dir!(), "symphony-pi-snapshot-#{System.unique_integer([:positive])}")
+    workspace = Path.join(test_root, "workspace")
+    approved_script = Path.join(test_root, "approved-pi")
+    replacement_script = Path.join(test_root, "replacement-pi")
+    File.mkdir_p!(workspace)
+    write_fake_pi!(approved_script)
+    File.write!(replacement_script, "#!/bin/sh\nexit 91\n")
+    File.chmod!(replacement_script, 0o755)
+
+    write_workflow_file!(Application.fetch_env!(:symphony_elixir, :workflow_file_path),
+      agent_backend: "pi",
+      pi_command: approved_script
+    )
+
+    config_snapshot = Config.settings!()
+
+    write_workflow_file!(Application.fetch_env!(:symphony_elixir, :workflow_file_path),
+      agent_backend: "pi",
+      pi_command: replacement_script
+    )
+
+    assert {:ok, session} = Backend.start_session(workspace, config_snapshot: config_snapshot)
+    assert session.session_id == "pi-session"
+    assert String.starts_with?(session.rpc.command, approved_script)
+    refute String.starts_with?(session.rpc.command, replacement_script)
+    assert :ok = Backend.stop_session(session)
+    File.rm_rf!(test_root)
   end
 
   test "runs a native Pi turn and maps completion and usage events" do
@@ -87,6 +118,85 @@ defmodule SymphonyElixir.Pi.BackendTest do
     assert_receive {:pi_message, %{event: :agent_settled, backend: :pi}}
     assert_receive {:pi_message, %{event: :usage, usage: %{"input_tokens" => 12, "output_tokens" => 7, "total_tokens" => 19}}}
     assert File.read!(turn.stderr_path) == "fake Pi stderr\n"
+
+    File.rm_rf!(test_root)
+  end
+
+  test "propagates caller-provided model selection into Pi command and receipts" do
+    test_root = Path.join(System.tmp_dir!(), "symphony-pi-model-policy-#{System.unique_integer([:positive])}")
+    workspace = Path.join(test_root, "workspace")
+    script = Path.join(test_root, "model-pi")
+    File.mkdir_p!(workspace)
+    write_model_pi!(script)
+
+    write_workflow_file!(Application.fetch_env!(:symphony_elixir, :workflow_file_path),
+      agent_backend: "pi",
+      pi_command: script
+    )
+
+    selection = %{
+      tier: "escalation",
+      rank: 1,
+      provider: "openai-codex",
+      model: "gpt-5.6-sol",
+      reasoning: "xhigh",
+      catalog_revision: "owner-approved-1",
+      catalog_sha256: String.duplicate("a", 64),
+      entitlement_evidence: "owner-decision:1",
+      cost_boundary: "subscription-only",
+      probe_receipt: "probe:1",
+      backend: "pi",
+      issue_state: "Rework",
+      promoted: true,
+      promotion_reason: "formal_tracker_state:rework"
+    }
+
+    issue = %Issue{id: "model-pi", identifier: "JARVIS-MODEL", title: "Pinned model", state: "Rework"}
+
+    assert {:ok, session} =
+             Backend.start_session(workspace,
+               model_selection: selection,
+               model_selection_receipt_path: "/evidence/model-selection.json"
+             )
+
+    assert session.model_selection == selection
+
+    assert {:ok, turn} =
+             Backend.run_turn(session, "run pinned model", issue,
+               model_selection: selection,
+               model_selection_receipt_path: "/evidence/model-selection.json"
+             )
+
+    receipt = turn.receipt_path |> File.read!() |> Jason.decode!()
+    assert receipt["model_selection"]["tier"] == "escalation"
+    assert receipt["model_selection"]["model"] == "gpt-5.6-sol"
+    assert receipt["model_selection_receipt_path"] == "/evidence/model-selection.json"
+    assert receipt["session"]["model"]["provider"] == "openai-codex"
+    assert receipt["session"]["thinking_level"] == "xhigh"
+    assert :ok = Backend.stop_session(session)
+    File.rm_rf!(test_root)
+  end
+
+  test "fails closed when Pi reports a different model than the pinned selection" do
+    test_root = Path.join(System.tmp_dir!(), "symphony-pi-model-mismatch-#{System.unique_integer([:positive])}")
+    workspace = Path.join(test_root, "workspace")
+    script = Path.join(test_root, "fake-pi")
+    File.mkdir_p!(workspace)
+    write_fake_pi!(script)
+
+    write_workflow_file!(Application.fetch_env!(:symphony_elixir, :workflow_file_path),
+      agent_backend: "pi",
+      pi_command: script
+    )
+
+    selection = %{
+      provider: "openai-codex",
+      model: "gpt-5.6-sol",
+      reasoning: "xhigh"
+    }
+
+    assert {:error, {:model_selection_mismatch, ^selection, %{provider: "openai", model: "gpt-5.6", reasoning: "xhigh"}}} =
+             Backend.start_session(workspace, model_selection: selection)
 
     File.rm_rf!(test_root)
   end
@@ -652,6 +762,50 @@ defmodule SymphonyElixir.Pi.BackendTest do
           printf '{"type":"response","id":"%s","success":true,"data":{"tokens":{"input":12,"output":7,"total":19}}}\\n' "$id"
           ;;
         *) exit 9 ;;
+      esac
+    done
+    """)
+
+    File.chmod!(path, 0o755)
+  end
+
+  defp write_model_pi!(path) do
+    File.write!(path, """
+    #!/bin/sh
+    case " $* " in
+      *" --provider openai-codex "*) ;;
+      *) exit 21 ;;
+    esac
+    case " $* " in
+      *" --model gpt-5.6-sol "*) ;;
+      *) exit 22 ;;
+    esac
+    case " $* " in
+      *" --thinking xhigh "*) ;;
+      *) exit 23 ;;
+    esac
+
+    while IFS= read -r line; do
+      id=$(printf '%s\\n' "$line" | sed -n 's/.*"id":"\\([^\"]*\\)".*/\\1/p')
+      case "$line" in
+        *'"type":"get_state"'*)
+          printf '{"type":"response","id":"%s","success":true,"data":{"sessionId":"pi-model-session","thinkingLevel":"xhigh","model":{"id":"gpt-5.6-sol","provider":"openai-codex"}}}\\n' "$id"
+          ;;
+        *'"type":"set_session_name"'*)
+          printf '{"type":"response","id":"%s","success":true}\\n' "$id"
+          ;;
+        *'"type":"prompt"'*)
+          printf '%s\\n' '{"type":"agent_start"}'
+          printf '%s\\n' '{"type":"agent_settled"}'
+          printf '{"type":"response","id":"%s","success":true}\\n' "$id"
+          ;;
+        *'"type":"get_last_assistant_text"'*)
+          printf '{"type":"response","id":"%s","success":true,"data":{"text":"done"}}\\n' "$id"
+          ;;
+        *'"type":"get_session_stats"'*)
+          printf '{"type":"response","id":"%s","success":true,"data":{"tokens":{"input":1,"output":1,"total":2}}}\\n' "$id"
+          ;;
+        *) exit 24 ;;
       esac
     done
     """)

@@ -1,4 +1,9 @@
 defmodule SymphonyElixir.TestSupport do
+  alias SymphonyElixir.Config.Schema
+  alias SymphonyElixir.Config.Schema.Agent, as: SchemaAgent
+  alias SymphonyElixir.Config.Schema.ModelPolicy, as: SchemaModelPolicy
+  alias SymphonyElixir.ModelPolicy
+
   @workflow_prompt "You are an agent for this repository."
 
   defmacro __using__(_opts) do
@@ -22,9 +27,20 @@ defmodule SymphonyElixir.TestSupport do
       alias SymphonyElixir.Workspace
 
       import SymphonyElixir.TestSupport,
-        only: [write_workflow_file!: 1, write_workflow_file!: 2, restore_env: 2, stop_default_http_server: 0]
+        only: [
+          write_workflow_file!: 1,
+          write_workflow_file!: 2,
+          force_workflow_reload_for_test: 0,
+          restore_env: 2,
+          stop_default_http_server: 0
+        ]
 
       setup do
+        previous_model_catalog_pin = System.get_env("SYMPHONY_MODEL_CATALOG_SHA256_PIN")
+        previous_model_policy_pin = System.get_env("SYMPHONY_MODEL_POLICY_SHA256_PIN")
+        System.delete_env("SYMPHONY_MODEL_CATALOG_SHA256_PIN")
+        System.delete_env("SYMPHONY_MODEL_POLICY_SHA256_PIN")
+
         workflow_root =
           Path.join(
             System.tmp_dir!(),
@@ -35,13 +51,15 @@ defmodule SymphonyElixir.TestSupport do
         workflow_file = Path.join(workflow_root, "WORKFLOW.md")
         write_workflow_file!(workflow_file)
         Workflow.set_workflow_file_path(workflow_file)
-        if Process.whereis(SymphonyElixir.WorkflowStore), do: SymphonyElixir.WorkflowStore.force_reload()
+        force_workflow_reload_for_test()
         stop_default_http_server()
 
         on_exit(fn ->
           Application.delete_env(:symphony_elixir, :workflow_file_path)
           Application.delete_env(:symphony_elixir, :server_port_override)
           Application.delete_env(:symphony_elixir, :memory_tracker_issues)
+          restore_env("SYMPHONY_MODEL_CATALOG_SHA256_PIN", previous_model_catalog_pin)
+          restore_env("SYMPHONY_MODEL_POLICY_SHA256_PIN", previous_model_policy_pin)
           File.rm_rf(workflow_root)
         end)
 
@@ -51,12 +69,62 @@ defmodule SymphonyElixir.TestSupport do
   end
 
   def write_workflow_file!(path, overrides \\ []) do
+    if Keyword.get(overrides, :model_policy_enabled, false) do
+      case Keyword.get(overrides, :model_catalog_sha256) do
+        digest when is_binary(digest) ->
+          System.put_env("SYMPHONY_MODEL_CATALOG_SHA256_PIN", digest)
+          System.put_env("SYMPHONY_MODEL_POLICY_SHA256_PIN", model_policy_authorization_sha256(overrides))
+
+        _ ->
+          :ok
+      end
+    end
+
     workflow = workflow_content(overrides)
     File.write!(path, workflow)
 
+    force_workflow_reload_for_test()
+
+    :ok
+  end
+
+  defp model_policy_authorization_sha256(overrides) do
+    settings = %Schema{
+      agent: %SchemaAgent{
+        backend: Keyword.get(overrides, :agent_backend, "codex")
+      },
+      model_policy: %SchemaModelPolicy{
+        enabled: Keyword.get(overrides, :model_policy_enabled, false),
+        catalog_path: Keyword.get(overrides, :model_catalog_path),
+        catalog_sha256: Keyword.fetch!(overrides, :model_catalog_sha256),
+        baseline_tier: Keyword.get(overrides, :model_baseline_tier, "baseline"),
+        escalation_tier: Keyword.get(overrides, :model_escalation_tier, "escalation"),
+        baseline_states:
+          overrides
+          |> Keyword.get(:model_baseline_states, ["Todo", "In Progress"])
+          |> Enum.map(&Schema.normalize_issue_state/1)
+          |> Enum.uniq(),
+        promotion_states:
+          overrides
+          |> Keyword.get(:model_promotion_states, ["Rework"])
+          |> Enum.map(&Schema.normalize_issue_state/1)
+          |> Enum.uniq()
+      }
+    }
+
+    ModelPolicy.authorization_sha256(settings)
+  end
+
+  def force_workflow_reload_for_test do
     if Process.whereis(SymphonyElixir.WorkflowStore) do
       try do
-        SymphonyElixir.WorkflowStore.force_reload()
+        case SymphonyElixir.WorkflowStore.force_reload() do
+          {:error, :model_policy_disable_requires_restart} ->
+            restart_workflow_store_for_test()
+
+          _result ->
+            :ok
+        end
       catch
         :exit, _reason -> :ok
       end
@@ -67,6 +135,11 @@ defmodule SymphonyElixir.TestSupport do
 
   def restore_env(key, nil), do: System.delete_env(key)
   def restore_env(key, value), do: System.put_env(key, value)
+
+  defp restart_workflow_store_for_test do
+    Supervisor.terminate_child(SymphonyElixir.Supervisor, SymphonyElixir.WorkflowStore)
+    Supervisor.restart_child(SymphonyElixir.Supervisor, SymphonyElixir.WorkflowStore)
+  end
 
   def stop_default_http_server do
     case Enum.find(Supervisor.which_children(SymphonyElixir.Supervisor), fn
@@ -110,6 +183,13 @@ defmodule SymphonyElixir.TestSupport do
           max_turns: 20,
           max_retry_backoff_ms: 300_000,
           max_concurrent_agents_by_state: %{},
+          model_policy_enabled: false,
+          model_catalog_path: nil,
+          model_catalog_sha256: nil,
+          model_baseline_tier: "baseline",
+          model_escalation_tier: "escalation",
+          model_baseline_states: ["Todo", "In Progress"],
+          model_promotion_states: ["Rework"],
           pi_command: "pi --mode rpc",
           codex_command: "codex app-server",
           codex_approval_policy: %{reject: %{sandbox_approval: true, rules: true, mcp_elicitations: true}},
@@ -155,6 +235,13 @@ defmodule SymphonyElixir.TestSupport do
     max_turns = Keyword.get(config, :max_turns)
     max_retry_backoff_ms = Keyword.get(config, :max_retry_backoff_ms)
     max_concurrent_agents_by_state = Keyword.get(config, :max_concurrent_agents_by_state)
+    model_policy_enabled = Keyword.get(config, :model_policy_enabled)
+    model_catalog_path = Keyword.get(config, :model_catalog_path)
+    model_catalog_sha256 = Keyword.get(config, :model_catalog_sha256)
+    model_baseline_tier = Keyword.get(config, :model_baseline_tier)
+    model_escalation_tier = Keyword.get(config, :model_escalation_tier)
+    model_baseline_states = Keyword.get(config, :model_baseline_states)
+    model_promotion_states = Keyword.get(config, :model_promotion_states)
     pi_command = Keyword.get(config, :pi_command)
     codex_command = Keyword.get(config, :codex_command)
     codex_approval_policy = Keyword.get(config, :codex_approval_policy)
@@ -202,6 +289,15 @@ defmodule SymphonyElixir.TestSupport do
         "  max_turns: #{yaml_value(max_turns)}",
         "  max_retry_backoff_ms: #{yaml_value(max_retry_backoff_ms)}",
         "  max_concurrent_agents_by_state: #{yaml_value(max_concurrent_agents_by_state)}",
+        model_policy_yaml(
+          model_policy_enabled,
+          model_catalog_path,
+          model_catalog_sha256,
+          model_baseline_tier,
+          model_escalation_tier,
+          model_baseline_states,
+          model_promotion_states
+        ),
         "pi:",
         "  command: #{yaml_value(pi_command)}",
         "codex:",
@@ -285,6 +381,28 @@ defmodule SymphonyElixir.TestSupport do
         "  max_concurrent_agents_per_host: #{yaml_value(max_concurrent_agents_per_host)}"
     ]
     |> Enum.reject(&(&1 in [nil, false]))
+    |> Enum.join("\n")
+  end
+
+  defp model_policy_yaml(
+         enabled,
+         catalog_path,
+         catalog_sha256,
+         baseline_tier,
+         escalation_tier,
+         baseline_states,
+         promotion_states
+       ) do
+    [
+      "model_policy:",
+      "  enabled: #{yaml_value(enabled)}",
+      "  catalog_path: #{yaml_value(catalog_path)}",
+      "  catalog_sha256: #{yaml_value(catalog_sha256)}",
+      "  baseline_tier: #{yaml_value(baseline_tier)}",
+      "  escalation_tier: #{yaml_value(escalation_tier)}",
+      "  baseline_states: #{yaml_value(baseline_states)}",
+      "  promotion_states: #{yaml_value(promotion_states)}"
+    ]
     |> Enum.join("\n")
   end
 

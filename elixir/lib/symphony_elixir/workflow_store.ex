@@ -8,6 +8,7 @@ defmodule SymphonyElixir.WorkflowStore do
 
   alias SymphonyElixir.Config
   alias SymphonyElixir.Config.Schema
+  alias SymphonyElixir.ModelPolicy
   alias SymphonyElixir.Workflow
 
   @poll_interval_ms 1_000
@@ -132,7 +133,14 @@ defmodule SymphonyElixir.WorkflowStore do
   defp reload_path(path, state) do
     case load_state(path) do
       {:ok, new_state} ->
-        {:ok, new_state}
+        case ModelPolicy.validate_reload(state.settings, new_state.settings) do
+          :ok ->
+            {:ok, new_state}
+
+          {:error, reason} ->
+            log_reload_error(path, reason)
+            {:error, reason, state}
+        end
 
       {:error, reason} ->
         log_reload_error(path, reason)
@@ -157,7 +165,7 @@ defmodule SymphonyElixir.WorkflowStore do
   defp load_state(path) do
     with {:ok, workflow} <- Workflow.load(path),
          {:ok, settings} <- Schema.parse(workflow.config),
-         :ok <- Config.validate_settings(settings),
+         {:ok, settings} <- Config.validated_settings(settings),
          {:ok, stamp} <- current_stamp(path) do
       {:ok, %State{path: path, stamp: stamp, workflow: workflow, settings: settings}}
     else

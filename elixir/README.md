@@ -190,6 +190,22 @@ Notes:
 - `agent.backend` selects the execution adapter and defaults to `codex`. `pi` is an explicit,
   local-only opt-in in this fork; Pi workers configured with SSH hosts are rejected until a native
   remote Pi transport is added.
+- `model_policy` is an optional, backend-independent entitlement gate. When enabled, the workflow
+  names exact baseline and escalation logical tiers, explicit state allowlists, a catalog path, and
+  the lowercase SHA-256 of the exact catalog bytes. Concrete provider/model/reasoning values stay in
+  that owner-approved catalog. Only baseline states use the baseline and only promotion states use
+  the exact named escalation; retry count, discovery, and visibility never authorize promotion.
+  The selected tuple and backend launch settings are immutable for the worker session and are
+  recorded before startup. The controller writes the selection receipt before creating a worker or
+  running workspace hooks; a receipt failure is therefore a preflight retry, not a worker failure.
+  Policy failures happen before worker creation, retain retry backoff, and do not consume a slot
+  needed by other ready work.
+- Policy-enabled Pi requires a Linux/WSL host with `bwrap` and usable user namespaces. Symphony
+  uses a read-only host-root mount, a read-write issue workspace, and a private mount over the
+  controller receipt directory so Pi cannot read or rewrite authoritative model evidence. If that
+  boundary is unavailable, dispatch fails closed before worker creation. This is intentionally not
+  claimed as a portable macOS boundary; leave policy-enabled Pi disabled there and use Codex or a
+  separately provisioned OS/container boundary.
 - `pi.command` is the base local Pi RPC command and should use `--mode rpc`; stderr is captured
   beside the workspace session proof. Symphony supplies the per-workspace session/config paths and
   isolation flags, removes ambient credential-like environment names, and appends only its generated
@@ -225,6 +241,17 @@ Notes:
 - Do not put a literal tracker token in a repo-owned `WORKFLOW.md` if an agent can read that
   workspace. Use `$VAR` or `api_key_command` so Symphony can keep the token out of the child
   environment.
+- When `model_policy.enabled` is true, neither `pi.command` nor `codex.command` may contain a model,
+  provider, or reasoning pin. Symphony appends the approved Pi flags and verifies Pi's reported
+  tuple. For Codex it sends provider/model/reasoning in `thread/start`, requires the response to
+  attest the same effective tuple, repeats model/reasoning in every `turn/start`, and persists a
+  controller-owned backend-attestation receipt before the first turn. Pi performs the same
+  attestation from `get_state` and persists the same receipt type.
+- The controller must start with `SYMPHONY_MODEL_CATALOG_SHA256_PIN` set to the exact configured
+  catalog digest. The policy pin also binds enablement, selected backend, exact tiers, and the
+  normalized state mapping. Both non-hot-reloaded owner pins are removed from worker environments;
+  changing catalog authorization or disabling an enabled policy therefore requires an explicit
+  controller restart, not only edits to the hot-reloaded workflow and catalog files.
 - For path values, `~` is expanded to the home directory.
 - For env-backed path values, use `$VAR`. `workspace.root` resolves `$VAR` before path handling,
   while `codex.command` stays a shell command string and any `$VAR` expansion there happens in the
@@ -242,6 +269,66 @@ hooks:
 codex:
   command: "$CODEX_BIN --config 'model=\"gpt-5.5\"' app-server"
 ```
+
+### Entitlement-aware model catalog
+
+Enable logical routing without placing concrete model IDs in `WORKFLOW.md`:
+
+```yaml
+model_policy:
+  enabled: true
+  catalog_path: ./model-entitlement-catalog.json
+  catalog_sha256: 0123456789abcdef0123456789abcdef0123456789abcdef0123456789abcdef
+  baseline_tier: baseline
+  escalation_tier: escalation
+  baseline_states: [Todo, In Progress]
+  promotion_states: [Rework]
+```
+
+The referenced JSON is a reviewed runtime projection. Its exact bytes must match
+`catalog_sha256`:
+
+```json
+{
+  "schema_version": "symphony/model-entitlement-catalog/v1",
+  "revision": "owner-approved-2026-09-18",
+  "tiers": [
+    {
+      "tier": "baseline",
+      "rank": 0,
+      "provider": "openai-codex",
+      "model": "approved-baseline-model",
+      "reasoning": "high",
+      "backends": ["codex", "pi"],
+      "entitlement": {
+        "status": "approved",
+        "evidence": "owner-decision-or-receipt-reference"
+      },
+      "cost_boundary": "existing-subscription-only",
+      "probe": {
+        "status": "passed",
+        "receipt": "successful-probe-receipt-reference"
+      }
+    }
+  ]
+}
+```
+
+Both named tiers must be approved, probe-backed, backend-eligible, and ordered as one exact approved
+step at startup. Other catalog entries may remain unapproved for inventory/quarantine purposes, but
+they are never selectable. Only `baseline_states` and `promotion_states` are authorized; every other
+tracker state fails closed. Catalog or workflow changes apply only to future attempts, and the launch
+command plus runtime settings come from the same immutable attempt snapshot as the selection. Each
+running attempt records authoritative evidence under the controller-owned
+`<workspace.root>/.symphony/model-selection-receipts/` directory for local workers. When SSH workers
+are configured, the same receipts use the controller-side `WORKFLOW.md` directory instead of the
+remote `workspace.root`; they are never rooted in a worker-writable issue workspace. The selection receipt is written before worker creation; the Codex and Pi backend
+attestation receipts are written there after the backend reports its effective tuple and before the
+first turn. Start the controller with both `SYMPHONY_MODEL_CATALOG_SHA256_PIN` and
+`SYMPHONY_MODEL_POLICY_SHA256_PIN`; the second pin binds the exact normalized state-to-tier mapping,
+not only catalog bytes. Both pins are removed from workers. Invalid hot reloads are reported and rejected while future attempts continue from the
+last-known-good validated workflow and catalog snapshot. A catalog file replacement alone cannot
+change routing.
 
 For a Windows-hosted Bitwarden CLI and a WSL2 Symphony runtime, the included helper reads one
 custom field and prints only its value. Keep the item identifier and field name in trusted workflow

@@ -7,7 +7,7 @@ defmodule SymphonyElixir.Orchestrator do
   require Logger
   import Bitwise, only: [<<<: 2]
 
-  alias SymphonyElixir.{AgentRunner, Config, StatusDashboard, Tracker, Workspace}
+  alias SymphonyElixir.{AgentRunner, Config, ModelPolicy, StatusDashboard, Tracker, Workspace}
   alias SymphonyElixir.Tracker.Issue
 
   @continuation_retry_delay_ms 1_000
@@ -167,6 +167,36 @@ defmodule SymphonyElixir.Orchestrator do
   end
 
   def handle_info(
+        {:codex_worker_update, issue_id,
+         %{
+           event: _,
+           timestamp: _,
+           model_attestation_ack_ref: ack_ref,
+           model_attestation_ack_pid: ack_pid
+         } = update},
+        %{running: running} = state
+      )
+      when is_reference(ack_ref) and is_pid(ack_pid) do
+    case Map.get(running, issue_id) do
+      nil ->
+        send(ack_pid, {:model_attestation_update_ack, ack_ref, {:error, :attempt_not_running}})
+        {:noreply, state}
+
+      running_entry ->
+        {updated_running_entry, token_delta} = integrate_codex_update(running_entry, update)
+
+        state =
+          state
+          |> apply_codex_token_delta(token_delta)
+          |> apply_codex_rate_limits(update)
+
+        send(ack_pid, {:model_attestation_update_ack, ack_ref, :ok})
+        notify_dashboard()
+        {:noreply, %{state | running: Map.put(running, issue_id, updated_running_entry)}}
+    end
+  end
+
+  def handle_info(
         {:codex_worker_update, issue_id, %{event: _, timestamp: _} = update},
         %{running: running} = state
       ) do
@@ -267,8 +297,8 @@ defmodule SymphonyElixir.Orchestrator do
       |> reconcile_running_issues()
       |> reconcile_blocked_issues()
 
-    with :ok <- Config.validate!(),
-         {:ok, issues} <- Tracker.fetch_issues_by_states(Config.settings!().tracker.active_states),
+    with {:ok, settings} <- Config.settings(),
+         {:ok, issues} <- Tracker.fetch_issues_by_states(settings.tracker.active_states),
          true <- available_slots(state) > 0 do
       choose_issues(issues, state)
     else
@@ -594,10 +624,29 @@ defmodule SymphonyElixir.Orchestrator do
 
   defp persist_cancellation_receipt(running_entry, reason) when is_map(running_entry) do
     identifier = Map.get(running_entry, :identifier, "unknown")
-    directory = Path.join(Config.local_workspace_root(), ".symphony/cancellation-receipts")
+    config_snapshot = Map.get(running_entry, :config_snapshot) || Config.settings!()
+    evidence_root = ModelPolicy.receipt_directory(config_snapshot) |> Path.dirname()
+    directory = Path.join(evidence_root, "cancellation-receipts")
     nonce = System.unique_integer([:positive, :monotonic])
     path = Path.join(directory, "#{safe_receipt_component(identifier)}-#{nonce}.json")
     temporary_path = "#{path}.tmp"
+
+    original_model_selection_receipt_path = Map.get(running_entry, :model_selection_receipt_path)
+
+    model_attestation_receipt_path =
+      Map.get(running_entry, :model_attestation_receipt_path) ||
+        ModelPolicy.recover_backend_attestation_receipt(
+          original_model_selection_receipt_path,
+          config_snapshot
+        )
+
+    stable_model_selection_receipt_path =
+      materialize_stable_receipt(original_model_selection_receipt_path, running_entry, config_snapshot)
+
+    running_entry =
+      Map.put(running_entry, :model_selection_receipt_path, stable_model_selection_receipt_path)
+
+    running_entry = Map.put(running_entry, :model_attestation_receipt_path, model_attestation_receipt_path)
     prior_receipt_path = cancellation_prior_receipt(running_entry, reason)
 
     receipt = %{
@@ -614,6 +663,9 @@ defmodule SymphonyElixir.Orchestrator do
       "backend_process_pid" => Map.get(running_entry, :backend_process_pid),
       "session_id" => Map.get(running_entry, :session_id),
       "workspace_path" => Map.get(running_entry, :workspace_path),
+      "model_selection" => ModelPolicy.receipt_selection(Map.get(running_entry, :model_selection)),
+      "model_selection_receipt_path" => stable_model_selection_receipt_path,
+      "model_attestation_receipt_path" => Map.get(running_entry, :model_attestation_receipt_path),
       "last_event" => Map.get(running_entry, :last_codex_event),
       "prior_receipt_path" => prior_receipt_path
     }
@@ -644,7 +696,8 @@ defmodule SymphonyElixir.Orchestrator do
         latest_session_receipt(running_entry) ||
         persist_interrupted_attempt_receipt(running_entry, reason)
 
-    materialize_stable_receipt(candidate_path, running_entry)
+    config_snapshot = Map.get(running_entry, :config_snapshot) || Config.settings!()
+    materialize_stable_receipt(candidate_path, running_entry, config_snapshot)
   end
 
   defp existing_receipt_path(running_entry) do
@@ -718,6 +771,9 @@ defmodule SymphonyElixir.Orchestrator do
         "pid" => Map.get(running_entry, :backend_process_pid),
         "stderr_path" => Map.get(running_entry, :stderr_path)
       },
+      "model_selection" => ModelPolicy.receipt_selection(Map.get(running_entry, :model_selection)),
+      "model_selection_receipt_path" => Map.get(running_entry, :model_selection_receipt_path),
+      "model_attestation_receipt_path" => Map.get(running_entry, :model_attestation_receipt_path),
       "assistant_text" => bounded_assistant_text(Map.get(running_entry, :last_assistant_text)),
       "available_stats" => cancellation_stats(running_entry),
       "stderr_tail" => receipt_stderr_tail(Map.get(running_entry, :stderr_path)),
@@ -740,25 +796,27 @@ defmodule SymphonyElixir.Orchestrator do
       nil
   end
 
-  defp interrupted_receipt_directory(%{workspace_path: workspace_path})
+  defp interrupted_receipt_directory(%{workspace_path: workspace_path} = running_entry)
        when is_binary(workspace_path) and workspace_path != "" do
-    Path.join(Config.local_workspace_root(), ".symphony/interrupted-attempt-receipts")
+    config_snapshot = Map.get(running_entry, :config_snapshot) || Config.settings!()
+    Path.join(controller_evidence_root(config_snapshot), "interrupted-attempt-receipts")
   end
 
-  defp interrupted_receipt_directory(_running_entry) do
-    Path.join(Config.local_workspace_root(), ".symphony/interrupted-attempt-receipts")
+  defp interrupted_receipt_directory(running_entry) do
+    config_snapshot = Map.get(running_entry, :config_snapshot) || Config.settings!()
+    Path.join(controller_evidence_root(config_snapshot), "interrupted-attempt-receipts")
   end
 
-  defp materialize_stable_receipt(nil, _running_entry), do: nil
+  defp materialize_stable_receipt(nil, _running_entry, _settings), do: nil
 
-  defp materialize_stable_receipt(path, _running_entry)
+  defp materialize_stable_receipt(path, _running_entry, settings)
        when is_binary(path) and not is_nil(path) do
-    if stable_receipt_path?(path) and File.regular?(path) do
+    if stable_receipt_path?(path, settings) and File.regular?(path) do
       path
     else
       identifier = Path.basename(path, Path.extname(path))
 
-      directory = Path.join(Config.local_workspace_root(), ".symphony/cancellation-receipts/prior-receipts")
+      directory = Path.join(controller_evidence_root(settings), "cancellation-receipts/prior-receipts")
       nonce = System.unique_integer([:positive, :monotonic])
       stable_path = Path.join(directory, "#{safe_receipt_component(identifier)}-#{nonce}.json")
       temporary_path = "#{stable_path}.tmp"
@@ -781,13 +839,19 @@ defmodule SymphonyElixir.Orchestrator do
       nil
   end
 
-  defp stable_receipt_path?(path) do
-    stable_root = Path.expand(Path.join(Config.local_workspace_root(), ".symphony"))
+  defp stable_receipt_path?(path, settings) do
+    stable_root = Path.expand(controller_evidence_root(settings))
     expanded_path = Path.expand(path)
 
     expanded_path == stable_root or
       String.starts_with?(expanded_path, stable_root <> "/") or
       String.starts_with?(expanded_path, stable_root <> "\\")
+  end
+
+  defp controller_evidence_root(settings) do
+    settings
+    |> ModelPolicy.receipt_directory()
+    |> Path.dirname()
   end
 
   defp cancellation_stats(running_entry) do
@@ -1214,21 +1278,67 @@ defmodule SymphonyElixir.Orchestrator do
   end
 
   defp spawn_issue_on_worker_host(%State{} = state, issue, attempt, recipient, worker_host) do
-    backend_name = Config.settings!().agent.backend
+    config_snapshot = Config.settings!()
+    backend_name = config_snapshot.agent.backend
+    backend_command = backend_command(config_snapshot, backend_name)
 
+    case preflight_model_policy(issue, attempt, backend_name, config_snapshot) do
+      {:ok, model_selection, selection_receipt_path} ->
+        start_issue_task(state, issue, attempt, recipient, worker_host, %{
+          backend_name: backend_name,
+          backend_command: backend_command,
+          config_snapshot: config_snapshot,
+          model_selection: model_selection,
+          model_selection_receipt_path: selection_receipt_path
+        })
+
+      {:error, reason} ->
+        Logger.error("Model policy blocked dispatch for #{issue_context(issue)} backend=#{backend_name}: #{inspect(reason)}")
+        next_attempt = if is_integer(attempt), do: attempt + 1, else: nil
+
+        schedule_issue_retry(state, issue.id, next_attempt, %{
+          identifier: issue.identifier,
+          issue_url: issue.url,
+          error: "model policy blocked dispatch: #{inspect(reason)}",
+          worker_host: worker_host,
+          backend: backend_name
+        })
+    end
+  end
+
+  defp start_issue_task(
+         %State{} = state,
+         issue,
+         attempt,
+         recipient,
+         worker_host,
+         %{
+           backend_name: backend_name,
+           backend_command: backend_command,
+           config_snapshot: config_snapshot,
+           model_selection: model_selection,
+           model_selection_receipt_path: model_selection_receipt_path
+         }
+       ) do
     case Task.Supervisor.start_child(state.task_supervisor, fn ->
            AgentRunner.run(
              issue,
              recipient,
              attempt: attempt,
              worker_host: worker_host,
-             backend: backend_name
+             backend: backend_name,
+             backend_command: backend_command,
+             config_snapshot: config_snapshot,
+             model_selection: model_selection,
+             model_selection_receipt_path: model_selection_receipt_path
            )
          end) do
       {:ok, pid} ->
         ref = Process.monitor(pid)
 
-        Logger.info("Dispatching issue to agent: #{issue_context(issue)} pid=#{inspect(pid)} attempt=#{inspect(attempt)} worker_host=#{worker_host || "local"}")
+        Logger.info(
+          "Dispatching issue to agent: #{issue_context(issue)} pid=#{inspect(pid)} attempt=#{inspect(attempt)} worker_host=#{worker_host || "local"} model_tier=#{model_tier_for_log(model_selection)}"
+        )
 
         running =
           Map.put(state.running, issue.id, %{
@@ -1237,6 +1347,9 @@ defmodule SymphonyElixir.Orchestrator do
             identifier: issue.identifier,
             issue: issue,
             backend: backend_name,
+            model_selection: model_selection,
+            model_selection_receipt_path: model_selection_receipt_path,
+            model_attestation_receipt_path: nil,
             worker_host: worker_host,
             workspace_path: nil,
             session_id: nil,
@@ -1247,7 +1360,8 @@ defmodule SymphonyElixir.Orchestrator do
             attempt_receipt_index: nil,
             turn_receipt_index: nil,
             codex_app_server_pid: nil,
-            backend_command: nil,
+            backend_command: backend_command,
+            config_snapshot: config_snapshot,
             stderr_path: nil,
             codex_input_tokens: 0,
             codex_output_tokens: 0,
@@ -1275,10 +1389,38 @@ defmodule SymphonyElixir.Orchestrator do
           identifier: issue.identifier,
           issue_url: issue.url,
           error: "failed to spawn agent: #{inspect(reason)}",
-          worker_host: worker_host
+          worker_host: worker_host,
+          backend: backend_name
         })
     end
   end
+
+  defp preflight_model_policy(issue, attempt, backend_name, config_snapshot) do
+    with {:ok, model_selection} <- ModelPolicy.resolve(issue, backend_name, config_snapshot),
+         :ok <- ModelPolicy.validate_runtime_requirements(backend_name, config_snapshot),
+         {:ok, selection_receipt_path} <-
+           ModelPolicy.persist_selection_receipt(
+             planned_workspace_path(issue, config_snapshot),
+             issue,
+             attempt,
+             model_selection,
+             config_snapshot
+           ) do
+      {:ok, model_selection, selection_receipt_path}
+    end
+  end
+
+  defp backend_command(config_snapshot, "pi"), do: config_snapshot.pi.command
+  defp backend_command(config_snapshot, "codex"), do: config_snapshot.codex.command
+
+  defp planned_workspace_path(%Issue{} = issue, config_snapshot) do
+    workflow_dir = SymphonyElixir.Workflow.workflow_file_path() |> Path.expand() |> Path.dirname()
+    workspace_root = Path.expand(config_snapshot.workspace.root, workflow_dir)
+    Path.join(workspace_root, Workspace.workspace_key(issue))
+  end
+
+  defp model_tier_for_log(%{tier: tier}) when is_binary(tier), do: tier
+  defp model_tier_for_log(_selection), do: "static-command"
 
   defp revalidate_issue_for_dispatch(%Issue{id: issue_id}, issue_fetcher, terminal_states)
        when is_binary(issue_id) and is_function(issue_fetcher, 1) do
@@ -1337,7 +1479,8 @@ defmodule SymphonyElixir.Orchestrator do
 
     %{
       state
-      | retry_attempts:
+      | claimed: MapSet.put(state.claimed, issue_id),
+        retry_attempts:
           Map.put(state.retry_attempts, issue_id, %{
             attempt: next_attempt,
             timer_ref: timer_ref,
@@ -1727,6 +1870,15 @@ defmodule SymphonyElixir.Orchestrator do
         |> maybe_put_runtime_value(:backend_process_pid, Map.get(metadata, :backend_process_pid))
         |> maybe_put_runtime_value(:model, Map.get(metadata, :model))
         |> maybe_put_runtime_value(:thinking_level, Map.get(metadata, :thinking_level))
+        |> maybe_put_runtime_value(:model_selection, Map.get(metadata, :model_selection))
+        |> maybe_put_runtime_value(
+          :model_selection_receipt_path,
+          Map.get(metadata, :model_selection_receipt_path)
+        )
+        |> maybe_put_runtime_value(
+          :model_attestation_receipt_path,
+          Map.get(metadata, :model_attestation_receipt_path)
+        )
         |> maybe_put_runtime_value(:session_file, Map.get(metadata, :session_file))
         |> maybe_put_runtime_value(:receipt_path, Map.get(metadata, :receipt_path))
         |> maybe_put_runtime_value(:backend_command, Map.get(metadata, :backend_command))
@@ -1818,6 +1970,9 @@ defmodule SymphonyElixir.Orchestrator do
     backend_process_pid = Map.get(running_entry, :backend_process_pid)
     model = Map.get(running_entry, :model)
     thinking_level = Map.get(running_entry, :thinking_level)
+    model_selection = Map.get(running_entry, :model_selection)
+    model_selection_receipt_path = Map.get(running_entry, :model_selection_receipt_path)
+    model_attestation_receipt_path = Map.get(running_entry, :model_attestation_receipt_path)
     session_file = Map.get(running_entry, :session_file)
     receipt_path = receipt_path_for_update(Map.get(running_entry, :receipt_path), update)
     backend_command = Map.get(running_entry, :backend_command)
@@ -1841,6 +1996,19 @@ defmodule SymphonyElixir.Orchestrator do
         backend_process_pid: runtime_value_for_update(backend_process_pid, update, :backend_process_pid),
         model: runtime_value_for_update(model, update, :model),
         thinking_level: runtime_value_for_update(thinking_level, update, :thinking_level),
+        model_selection: runtime_value_for_update(model_selection, update, :model_selection),
+        model_selection_receipt_path:
+          runtime_value_for_update(
+            model_selection_receipt_path,
+            update,
+            :model_selection_receipt_path
+          ),
+        model_attestation_receipt_path:
+          runtime_value_for_update(
+            model_attestation_receipt_path,
+            update,
+            :model_attestation_receipt_path
+          ),
         session_file: runtime_value_for_update(session_file, update, :session_file),
         receipt_path: receipt_path,
         backend_command: runtime_value_for_update(backend_command, update, :backend_command),

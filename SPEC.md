@@ -241,6 +241,9 @@ Fields (logical):
 - `started_at`
 - `status`
 - `error` (OPTIONAL)
+- `model_selection` (OPTIONAL immutable logical tier, provider/model/reasoning, catalog revision/hash,
+  backend, issue state, and promotion reason selected before launch)
+- `model_selection_receipt_path` (OPTIONAL path to the durable pre-launch evidence receipt)
 
 #### 4.1.6 Live Session (Agent Session Metadata)
 
@@ -258,6 +261,9 @@ Fields:
 - `codex_input_tokens` (integer)
 - `codex_output_tokens` (integer)
 - `codex_total_tokens` (integer)
+- `model_selection` (object or null, immutable for the attempt)
+- `model_selection_receipt_path` (string or null)
+- `model_attestation_receipt_path` (string or null)
 - `last_reported_input_tokens` (integer)
 - `last_reported_output_tokens` (integer)
 - `last_reported_total_tokens` (integer)
@@ -464,7 +470,64 @@ Fields:
   - State keys are normalized (`trim + lowercase`) for lookup.
   - Invalid entries (non-positive or non-numeric) are ignored.
 
-#### 5.3.6 `pi` (object)
+#### 5.3.6 `model_policy` (object)
+
+This OPTIONAL extension resolves a logical tier to one concrete model before an attempt starts.
+Provider discovery is availability evidence only and MUST NOT grant entitlement.
+
+Fields:
+
+- `enabled` (boolean), default `false`.
+- `catalog_path` (path), REQUIRED when enabled; relative paths resolve from `WORKFLOW.md`.
+- `catalog_sha256` (lowercase SHA-256), REQUIRED when enabled; binds the exact catalog bytes.
+- `baseline_tier` (non-blank string), default `baseline`.
+- `escalation_tier` (non-blank string), default `escalation`.
+- `baseline_states` (non-empty list of tracker state names), default `[Todo, In Progress]`.
+- `promotion_states` (non-empty list of tracker state names), default `[Rework]`; both state lists
+  are normalized using trim plus lowercase and MUST NOT overlap.
+
+An enabled catalog MUST identify a schema/revision and uniquely ranked logical tiers. A selectable
+entry MUST carry an explicit owner-approved entitlement status and evidence, cost boundary, passing
+probe receipt, concrete provider/model/reasoning values, and supported backend list. Unknown,
+unverified, disabled, or merely provider-visible entries MUST remain unselectable. The configured
+baseline and escalation tiers MUST both be approved for the selected backend or startup validation
+fails. The named escalation tier MUST be higher than the baseline with no intervening approved tier;
+catalog order never implicitly grants escalation.
+
+Only a configured baseline state selects the baseline, and only a configured promotion state selects
+the exact named escalation tier. Every other state fails closed. No retry/attempt count, provider
+error, callback failure, or infrastructure failure may influence promotion. A policy failure MUST
+occur before worker creation, retain its retry claim/backoff, consume no worker slot, and not prevent
+other ready issues from dispatching.
+
+The selection, backend command, and model-affecting runtime settings MUST be captured from one
+validated immutable snapshot before task creation and remain immutable across continuation turns in
+that attempt. The validated catalog bytes/projection belong to the same snapshot; replacing the
+external catalog without a valid workflow reload MUST NOT change routing for future attempts.
+Future valid workflow/catalog revisions affect future attempts only; an invalid hot reload MUST
+retain the last-known-good validated snapshot while surfacing the rejection.
+
+The runtime MUST resolve policy, verify the non-hot-reloaded owner authorization pin, and persist a
+pre-launch selection receipt before creating the worker or running workspace hooks. A receipt write
+failure is a policy preflight failure: it retains claim/backoff and consumes no worker slot. The
+receipt is written in controller-owned stable storage outside the issue workspace. For SSH workers,
+controller evidence storage MUST remain local to the controller (for example, beside the loaded
+`WORKFLOW.md`), never under the remote `workspace.root`. It contains
+issue/state, attempt, logical tier, concrete provider/model/reasoning, catalog revision/hash,
+entitlement/probe/cost evidence, selected backend, and promotion reason. After the backend reports
+its effective provider/model/reasoning tuple, the runtime MUST persist a controller-owned
+backend-attestation receipt before the first turn; Codex and Pi MUST both use this contract.
+Cancellation evidence MUST retain stable links to both receipts after workspace cleanup. Backend
+commands MUST NOT contain a conflicting static provider/model/reasoning pin when this policy is
+enabled.
+
+The workflow digest is necessary but not an authorization root. Policy-enabled startup MUST also
+require the same digest from a non-hot-reloaded owner launch boundary. That owner authorization MUST
+bind enablement, selected backend, catalog digest, exact tiers, and normalized state mappings;
+workers MUST NOT inherit it. Disabling an enabled policy by hot reload is not permitted and requires
+an explicit controller restart. Changing the authorized catalog requires the same explicit restart.
+
+#### 5.3.7 `pi` (object)
 
 Fields:
 
@@ -481,6 +544,10 @@ Fields:
     be used as a worker boundary.
   - In this fork's first slice, Pi is local-only. Configured SSH workers are rejected rather than
     silently treated as supported.
+  - When model policy is enabled for Pi, the local worker MUST provide a Linux/WSL `bwrap` mount/PID
+    boundary that exposes only the issue workspace read-write and mounts the controller receipt
+    directory privately. If `bwrap` or usable namespaces are unavailable, dispatch MUST fail closed
+    before worker creation. This boundary is not claimed as portable macOS support.
   - When the selected tracker advertises agent tools, the runtime MUST register them through a
     generated Pi extension backed by a per-session listener bound only to loopback. The capability,
     tool-spec snapshot, tracker-settings snapshot, and normalized issue context MUST be scoped to
@@ -498,8 +565,12 @@ Fields:
   - If reconciliation cancels an in-flight Pi worker before normal completion evidence exists, the
     runtime MUST persist an interrupted attempt receipt from available session/PID/model/usage/text
     and stderr evidence before process teardown, and link it from the cancellation receipt.
+  - When `model_policy` is enabled, the runtime MUST append the pinned provider, model, and reasoning
+    flags, verify the initial Pi state reports the exact same values, persist a backend-attestation
+    receipt before the first turn, and include the selection plus both receipt paths in every
+    completion/failure receipt.
 
-#### 5.3.7 `codex` (object)
+#### 5.3.8 `codex` (object)
 
 Fields:
 
@@ -515,6 +586,10 @@ fields locally if they want stricter startup checks.
   - Default: `codex app-server`
   - The runtime launches this command via `bash -lc` in the workspace directory.
   - The launched process MUST speak a compatible app-server protocol over stdio.
+  - When `model_policy` is enabled, the pinned provider/model/reasoning MUST be sent in
+    `thread/start`; its response MUST attest the exact effective tuple before a turn begins. The
+    pinned model/reasoning MUST also be sent in every `turn/start`; the attempt MUST NOT inherit a
+    different command-level pin.
 - `approval_policy` (Codex `AskForApproval` value)
   - Default: implementation-defined.
 - `thread_sandbox` (Codex `SandboxMode` value)
@@ -645,6 +720,9 @@ Validation checks:
   resolution.
 - `codex.command` is present and non-empty when `agent.backend` is `codex`.
 - `pi.command` is present and non-empty when `agent.backend` is `pi`.
+- When `model_policy.enabled` is true, the exact catalog digest/schema, external owner digest pin,
+  both exact approved tiers, state allowlists, backend entitlement, evidence fields, and absence of
+  conflicting backend command pins are valid.
 
 ### 6.4 Core Config Fields Summary (Cheat Sheet)
 
@@ -671,6 +749,13 @@ not require recognizing or validating extension fields unless that extension is 
 - `agent.max_turns`: integer, default `20`
 - `agent.max_retry_backoff_ms`: integer, default `300000` (5m)
 - `agent.max_concurrent_agents_by_state`: map of positive integers, default `{}`
+- `model_policy.enabled`: boolean, default `false`
+- `model_policy.catalog_path`: path, required when enabled
+- `model_policy.catalog_sha256`: lowercase SHA-256, required when enabled
+- `model_policy.baseline_tier`: non-blank string, default `baseline`
+- `model_policy.escalation_tier`: non-blank string, default `escalation`
+- `model_policy.baseline_states`: tracker state list, default `[Todo, In Progress]`
+- `model_policy.promotion_states`: tracker state list, default `[Rework]`
 - `pi.command`: shell command string, default `pi --mode rpc`
 - `codex.command`: shell command string, default `codex app-server`
 - `codex.approval_policy`: Codex `AskForApproval` value, default implementation-defined

@@ -4,7 +4,17 @@ defmodule SymphonyElixir.AgentRunner do
   """
 
   require Logger
-  alias SymphonyElixir.{AgentBackend, Config, PromptBuilder, Tracker, Workspace}
+
+  alias SymphonyElixir.{
+    AgentBackend,
+    Config,
+    ModelPolicy,
+    PromptBuilder,
+    Tracker,
+    Workflow,
+    Workspace
+  }
+
   alias SymphonyElixir.Tracker.Issue
 
   @type worker_host :: String.t() | nil
@@ -19,34 +29,96 @@ defmodule SymphonyElixir.AgentRunner do
 
   @spec run(map(), pid() | nil, keyword()) :: :ok | no_return()
   def run(issue, codex_update_recipient \\ nil, opts \\ []) do
+    config_snapshot = Keyword.get(opts, :config_snapshot, Config.settings!())
+    opts = Keyword.put_new(opts, :config_snapshot, config_snapshot)
+
     # The orchestrator owns host retries so one worker lifetime never hops machines.
-    worker_host = selected_worker_host(Keyword.get(opts, :worker_host), Config.settings!().worker.ssh_hosts)
+    worker_host = selected_worker_host(Keyword.get(opts, :worker_host), config_snapshot.worker.ssh_hosts)
 
-    Logger.info("Starting agent run for #{issue_context(issue)} worker_host=#{worker_host_for_log(worker_host)}")
+    case prepare_model_policy(issue, opts, config_snapshot) do
+      {:ok, opts} ->
+        Logger.info("Starting agent run for #{issue_context(issue)} worker_host=#{worker_host_for_log(worker_host)}")
 
-    case run_on_worker_host(issue, codex_update_recipient, opts, worker_host) do
-      :ok ->
-        :ok
+        case run_on_worker_host(issue, codex_update_recipient, opts, worker_host) do
+          :ok ->
+            :ok
+
+          {:error, reason} ->
+            Logger.error("Agent run failed for #{issue_context(issue)}: #{inspect(reason)}")
+            raise RuntimeError, "Agent run failed for #{issue_context(issue)}: #{inspect(reason)}"
+        end
 
       {:error, reason} ->
-        Logger.error("Agent run failed for #{issue_context(issue)}: #{inspect(reason)}")
-        raise RuntimeError, "Agent run failed for #{issue_context(issue)}: #{inspect(reason)}"
+        Logger.error("Agent policy preflight failed for #{issue_context(issue)}: #{inspect(reason)}")
+        raise RuntimeError, "Agent policy preflight failed for #{issue_context(issue)}: #{inspect(reason)}"
     end
+  end
+
+  defp prepare_model_policy(issue, opts, config_snapshot) do
+    backend_name = Keyword.get(opts, :backend, config_snapshot.agent.backend)
+    supplied_selection = Keyword.get(opts, :model_selection)
+    supplied_receipt_path = Keyword.get(opts, :model_selection_receipt_path)
+
+    with {:ok, expected_selection} <- ModelPolicy.resolve(issue, backend_name, config_snapshot),
+         :ok <- ModelPolicy.validate_runtime_requirements(backend_name, config_snapshot),
+         :ok <- validate_supplied_selection(expected_selection, supplied_selection),
+         {:ok, receipt_path} <-
+           ensure_selection_receipt(
+             issue,
+             Keyword.get(opts, :attempt),
+             expected_selection,
+             supplied_receipt_path,
+             config_snapshot
+           ) do
+      {:ok,
+       opts
+       |> Keyword.put(:model_selection, expected_selection)
+       |> Keyword.put(:model_selection_receipt_path, receipt_path)}
+    end
+  end
+
+  defp validate_supplied_selection(expected, expected), do: :ok
+
+  defp validate_supplied_selection(expected, supplied),
+    do: {:error, {:model_policy_selection_mismatch, %{expected: expected, supplied: supplied}}}
+
+  defp ensure_selection_receipt(_issue, _attempt, nil, nil, _config_snapshot), do: {:ok, nil}
+
+  defp ensure_selection_receipt(_issue, _attempt, _selection, path, _config_snapshot)
+       when is_binary(path) do
+    if File.regular?(path) do
+      {:ok, path}
+    else
+      {:error, {:model_selection_receipt_missing, path}}
+    end
+  end
+
+  defp ensure_selection_receipt(issue, attempt, selection, nil, config_snapshot) do
+    workspace = planned_workspace_path(issue, config_snapshot)
+    ModelPolicy.persist_selection_receipt(workspace, issue, attempt, selection, config_snapshot)
+  end
+
+  defp planned_workspace_path(%Issue{} = issue, config_snapshot) do
+    workflow_dir = Workflow.workflow_file_path() |> Path.expand() |> Path.dirname()
+    workspace_root = Path.expand(config_snapshot.workspace.root, workflow_dir)
+    Path.join(workspace_root, Workspace.workspace_key(issue))
   end
 
   defp run_on_worker_host(issue, codex_update_recipient, opts, worker_host) do
     Logger.info("Starting worker attempt for #{issue_context(issue)} worker_host=#{worker_host_for_log(worker_host)}")
 
-    case Workspace.create_for_issue(issue, worker_host) do
+    config_snapshot = Keyword.get(opts, :config_snapshot, Config.settings!())
+
+    case Workspace.create_for_issue(issue, worker_host, config_snapshot) do
       {:ok, workspace} ->
         send_worker_runtime_info(codex_update_recipient, issue, worker_host, workspace)
 
         try do
-          with :ok <- Workspace.run_before_run_hook(workspace, issue, worker_host) do
+          with :ok <- Workspace.run_before_run_hook(workspace, issue, worker_host, config_snapshot) do
             run_agent_turns(workspace, issue, codex_update_recipient, opts, worker_host)
           end
         after
-          Workspace.run_after_run_hook(workspace, issue, worker_host)
+          Workspace.run_after_run_hook(workspace, issue, worker_host, config_snapshot)
         end
 
       {:error, reason} ->
@@ -85,25 +157,60 @@ defmodule SymphonyElixir.AgentRunner do
   defp send_worker_runtime_info(_recipient, _issue, _worker_host, _workspace), do: :ok
 
   defp run_agent_turns(workspace, issue, codex_update_recipient, opts, worker_host) do
-    max_turns = Keyword.get(opts, :max_turns, Config.settings!().agent.max_turns)
+    config_snapshot = Keyword.get(opts, :config_snapshot, Config.settings!())
+    max_turns = Keyword.get(opts, :max_turns, config_snapshot.agent.max_turns)
     issue_state_fetcher = Keyword.get(opts, :issue_state_fetcher, &Tracker.fetch_issues_by_ids/1)
 
     with {:ok, backend} <- resolve_backend(opts),
-         {:ok, session} <- backend.start_session(workspace, worker_host: worker_host, issue: issue) do
+         {:ok, model_selection} <- resolve_model_selection(issue, backend, opts),
+         {:ok, selection_receipt_path} <-
+           selection_receipt_path(
+             workspace,
+             issue,
+             Keyword.get(opts, :attempt),
+             model_selection,
+             config_snapshot,
+             Keyword.get(opts, :model_selection_receipt_path)
+           ),
+         :ok <-
+           send_model_selection_update(
+             codex_update_recipient,
+             issue,
+             backend,
+             model_selection,
+             selection_receipt_path
+           ),
+         {:ok, session} <-
+           backend.start_session(
+             workspace,
+             worker_host: worker_host,
+             issue: issue,
+             model_selection: model_selection,
+             model_selection_receipt_path: selection_receipt_path,
+             config_snapshot: config_snapshot,
+             backend_command: Keyword.get(opts, :backend_command)
+           ) do
       try do
-        do_run_agent_turns(
-          %{
-            backend: backend,
-            app_session: session,
-            workspace: workspace,
-            issue: issue,
-            recipient: codex_update_recipient,
-            opts: opts,
-            issue_state_fetcher: issue_state_fetcher,
-            max_turns: max_turns
-          },
-          1
-        )
+        with :ok <- send_backend_session_update(codex_update_recipient, issue, backend, session) do
+          pinned_opts =
+            opts
+            |> Keyword.put(:model_selection, model_selection)
+            |> Keyword.put(:model_selection_receipt_path, selection_receipt_path)
+
+          do_run_agent_turns(
+            %{
+              backend: backend,
+              app_session: session,
+              workspace: workspace,
+              issue: issue,
+              recipient: codex_update_recipient,
+              opts: pinned_opts,
+              issue_state_fetcher: issue_state_fetcher,
+              max_turns: max_turns
+            },
+            1
+          )
+        end
       after
         backend.stop_session(session)
       end
@@ -160,8 +267,80 @@ defmodule SymphonyElixir.AgentRunner do
   end
 
   defp resolve_backend(opts) do
-    backend_name = Keyword.get(opts, :backend, Config.settings!().agent.backend)
+    config_snapshot = Keyword.get(opts, :config_snapshot, Config.settings!())
+    backend_name = Keyword.get(opts, :backend, config_snapshot.agent.backend)
     AgentBackend.resolve(backend_name)
+  end
+
+  defp resolve_model_selection(_issue, _backend, opts) do
+    case Keyword.fetch(opts, :model_selection) do
+      {:ok, selection} -> {:ok, selection}
+      :error -> {:ok, nil}
+    end
+  end
+
+  defp selection_receipt_path(_workspace, _issue, _attempt, nil, _config_snapshot, _path),
+    do: {:ok, nil}
+
+  defp selection_receipt_path(
+         _workspace,
+         _issue,
+         _attempt,
+         _selection,
+         _config_snapshot,
+         path
+       )
+       when is_binary(path),
+       do: {:ok, path}
+
+  defp selection_receipt_path(workspace, issue, attempt, selection, config_snapshot, nil) do
+    ModelPolicy.persist_selection_receipt(workspace, issue, attempt, selection, config_snapshot)
+  end
+
+  defp send_model_selection_update(_recipient, _issue, _backend, nil, nil), do: :ok
+
+  defp send_model_selection_update(recipient, issue, backend, selection, receipt_path) do
+    send_codex_update(recipient, issue, %{
+      event: :model_selection_pinned,
+      payload: ModelPolicy.receipt_selection(selection),
+      model_selection: selection,
+      model_selection_receipt_path: receipt_path,
+      receipt_path: receipt_path,
+      timestamp: DateTime.utc_now(),
+      backend: backend_name(backend)
+    })
+  end
+
+  defp send_backend_session_update(_recipient, _issue, _backend, %{model_attestation_receipt_path: nil}),
+    do: :ok
+
+  defp send_backend_session_update(recipient, issue, backend, session) do
+    ack_ref = make_ref()
+
+    send_codex_update(recipient, issue, %{
+      event: :backend_session_started,
+      model_selection: Map.get(session, :model_selection),
+      model_selection_receipt_path: Map.get(session, :model_selection_receipt_path),
+      model_attestation_receipt_path: Map.get(session, :model_attestation_receipt_path),
+      session_id: Map.get(session, :session_id),
+      timestamp: DateTime.utc_now(),
+      backend: backend_name(backend),
+      model_attestation_ack_ref: ack_ref,
+      model_attestation_ack_pid: self()
+    })
+
+    await_backend_session_ack(recipient, ack_ref)
+  end
+
+  defp await_backend_session_ack(recipient, _ack_ref) when not is_pid(recipient), do: :ok
+
+  defp await_backend_session_ack(_recipient, ack_ref) do
+    receive do
+      {:model_attestation_update_ack, ^ack_ref, :ok} -> :ok
+      {:model_attestation_update_ack, ^ack_ref, {:error, reason}} -> {:error, reason}
+    after
+      5_000 -> {:error, :model_attestation_update_ack_timeout}
+    end
   end
 
   defp backend_name(SymphonyElixir.Codex.AppServer), do: :codex

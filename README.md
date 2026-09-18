@@ -1,7 +1,8 @@
 # Symphony
 
 Symphony turns project work into isolated, autonomous implementation runs, allowing teams to manage
-work instead of supervising coding agents.
+work instead of supervising coding agents. Implementations can also pin an owner-approved logical
+model tier for each attempt so retries and provider discovery cannot silently escalate cost or capability.
 
 [![Symphony demo video preview](.github/media/symphony-demo-poster.jpg)](https://player.vimeo.com/video/1186371009?h=5626e4b899)
 

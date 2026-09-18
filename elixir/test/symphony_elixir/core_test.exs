@@ -680,6 +680,83 @@ defmodule SymphonyElixir.CoreTest do
     end
   end
 
+  test "cancellation keeps remote model evidence local and recovers attestation links" do
+    test_root =
+      Path.join(
+        System.tmp_dir!(),
+        "symphony-elixir-remote-policy-cancellation-#{System.unique_integer([:positive])}"
+      )
+
+    issue_id = "issue-remote-policy-cancellation"
+    identifier = "MT-REMOTE-POLICY"
+    workspace = Path.join(test_root, identifier)
+
+    try do
+      write_workflow_file!(Workflow.workflow_file_path(),
+        workspace_root: test_root,
+        tracker_active_states: ["Todo", "In Progress"],
+        tracker_terminal_states: ["Done"]
+      )
+
+      settings = Config.settings!()
+      remote_settings = %{settings | worker: %{settings.worker | ssh_hosts: ["worker-a"]}}
+      receipt_directory = SymphonyElixir.ModelPolicy.receipt_directory(remote_settings)
+      selection_path = Path.join(receipt_directory, "MT-REMOTE-POLICY-selection.json")
+      attestation_path = Path.join(receipt_directory, "MT-REMOTE-POLICY-selection-attestation-deadbeef.json")
+
+      File.mkdir_p!(receipt_directory)
+      File.write!(selection_path, "selection")
+      File.write!(attestation_path, "attestation")
+
+      agent_pid =
+        spawn(fn ->
+          receive do
+            :stop -> :ok
+          end
+        end)
+
+      state = %Orchestrator.State{
+        running: %{
+          issue_id => %{
+            pid: agent_pid,
+            ref: nil,
+            identifier: identifier,
+            issue: %Issue{id: issue_id, state: "In Progress", identifier: identifier},
+            backend: :codex,
+            session_id: "remote-policy-session",
+            model_selection_receipt_path: selection_path,
+            config_snapshot: remote_settings,
+            workspace_path: workspace,
+            retry_attempt: 0,
+            turn_count: 1,
+            started_at: DateTime.utc_now()
+          }
+        },
+        claimed: MapSet.new([issue_id]),
+        codex_totals: %{input_tokens: 0, output_tokens: 0, total_tokens: 0, seconds_running: 0},
+        retry_attempts: %{}
+      }
+
+      updated_state =
+        Orchestrator.reconcile_issue_states_for_test(
+          [%Issue{id: issue_id, identifier: identifier, state: "Done", title: "Remote policy"}],
+          state
+        )
+
+      refute Map.has_key?(updated_state.running, issue_id)
+
+      [cancellation_path] =
+        Path.wildcard(Path.join(Path.dirname(receipt_directory), "cancellation-receipts/MT-REMOTE-POLICY-*.json"))
+
+      cancellation = cancellation_path |> File.read!() |> Jason.decode!()
+      assert cancellation["model_selection_receipt_path"] == selection_path
+      assert cancellation["model_attestation_receipt_path"] == attestation_path
+      refute String.starts_with?(cancellation_path, remote_settings.workspace.root)
+    after
+      File.rm_rf(test_root)
+    end
+  end
+
   test "terminal cleanup preserves cancellation and prior receipt links after removing workspace" do
     test_root =
       Path.join(

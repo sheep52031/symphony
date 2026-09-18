@@ -32,11 +32,21 @@ agent:
   backend: codex
   max_concurrent_agents: 10
   max_turns: 20
+# Optional entitlement-aware routing. Keep concrete model IDs in the hash-pinned
+# catalog, not in backend commands. See README.md for the catalog schema.
+# model_policy:
+#   enabled: true
+#   catalog_path: ./model-entitlement-catalog.json
+#   catalog_sha256: <lowercase-sha256-of-exact-catalog-bytes>
+#   baseline_tier: baseline
+#   escalation_tier: escalation
+#   baseline_states: [Todo, In Progress]
+#   promotion_states: [Rework]
 pi:
   # Base command for non-interactive bash -lc; Symphony supplies the isolation/session flags.
   command: pi --mode rpc
 codex:
-  command: codex --config shell_environment_policy.inherit=all --config 'model="gpt-5.5"' --config model_reasoning_effort=xhigh app-server
+  command: codex --config shell_environment_policy.inherit=all app-server
   approval_policy: never
   thread_sandbox: workspace-write
   turn_sandbox_policy:

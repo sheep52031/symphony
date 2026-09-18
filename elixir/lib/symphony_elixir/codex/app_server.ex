@@ -7,7 +7,8 @@ defmodule SymphonyElixir.Codex.AppServer do
 
   @behaviour SymphonyElixir.AgentBackend
 
-  alias SymphonyElixir.{Codex.DynamicTool, Config, PathSafety, SSH}
+  alias SymphonyElixir.{Codex.DynamicTool, Config, ModelPolicy, PathSafety, SSH}
+  alias SymphonyElixir.Config.Schema
 
   @initialize_id 1
   @thread_start_id 2
@@ -24,7 +25,12 @@ defmodule SymphonyElixir.Codex.AppServer do
           thread_id: String.t(),
           workspace: Path.t(),
           worker_host: String.t() | nil,
-          dynamic_tool_binding: map()
+          dynamic_tool_binding: map(),
+          model_selection: ModelPolicy.selection() | nil,
+          model_selection_receipt_path: Path.t() | nil,
+          model_attestation_receipt_path: Path.t() | nil,
+          read_timeout_ms: pos_integer(),
+          turn_timeout_ms: pos_integer()
         }
 
   @spec run(Path.t(), String.t(), map(), keyword()) :: {:ok, map()} | {:error, term()}
@@ -43,14 +49,38 @@ defmodule SymphonyElixir.Codex.AppServer do
   def start_session(workspace, opts \\ []) do
     worker_host = Keyword.get(opts, :worker_host)
     dynamic_tool_binding = DynamicTool.bind()
+    config_snapshot = Keyword.get(opts, :config_snapshot, Config.settings!())
+    backend_command = Keyword.get(opts, :backend_command) || config_snapshot.codex.command
+    model_selection = Keyword.get(opts, :model_selection)
 
-    with {:ok, expanded_workspace} <- validate_workspace_cwd(workspace, worker_host),
-         {:ok, port} <- start_port(expanded_workspace, worker_host, dynamic_tool_binding) do
-      metadata = port_metadata(port, worker_host)
+    with {:ok, expanded_workspace} <- validate_workspace_cwd(workspace, worker_host, config_snapshot),
+         {:ok, port} <-
+           start_port(expanded_workspace, worker_host, dynamic_tool_binding, backend_command) do
+      metadata =
+        port
+        |> port_metadata(worker_host)
+        |> Map.put(:backend_command, backend_command)
 
-      with {:ok, session_policies} <- session_policies(expanded_workspace, worker_host),
-           {:ok, thread_id} <-
-             do_start_session(port, expanded_workspace, session_policies, dynamic_tool_binding) do
+      with {:ok, session_policies} <-
+             session_policies(config_snapshot, expanded_workspace, worker_host),
+           {:ok, {thread_id, actual_selection}} <-
+             do_start_session(
+               port,
+               expanded_workspace,
+               session_policies,
+               dynamic_tool_binding,
+               model_selection,
+               config_snapshot.codex.read_timeout_ms
+             ),
+           {:ok, model_attestation_receipt_path} <-
+             ModelPolicy.persist_backend_attestation(
+               Keyword.get(opts, :model_selection_receipt_path),
+               :codex,
+               model_selection,
+               actual_selection,
+               codex_attested_runtime(metadata, session_policies, config_snapshot),
+               config_snapshot
+             ) do
         {:ok,
          %{
            port: port,
@@ -62,7 +92,12 @@ defmodule SymphonyElixir.Codex.AppServer do
            thread_id: thread_id,
            workspace: expanded_workspace,
            worker_host: worker_host,
-           dynamic_tool_binding: dynamic_tool_binding
+           dynamic_tool_binding: dynamic_tool_binding,
+           model_selection: model_selection,
+           model_selection_receipt_path: Keyword.get(opts, :model_selection_receipt_path),
+           model_attestation_receipt_path: model_attestation_receipt_path,
+           read_timeout_ms: config_snapshot.codex.read_timeout_ms,
+           turn_timeout_ms: config_snapshot.codex.turn_timeout_ms
          }}
       else
         {:error, reason} ->
@@ -83,7 +118,12 @@ defmodule SymphonyElixir.Codex.AppServer do
           turn_sandbox_policy: turn_sandbox_policy,
           thread_id: thread_id,
           workspace: workspace,
-          dynamic_tool_binding: dynamic_tool_binding
+          dynamic_tool_binding: dynamic_tool_binding,
+          model_selection: model_selection,
+          model_selection_receipt_path: model_selection_receipt_path,
+          model_attestation_receipt_path: model_attestation_receipt_path,
+          read_timeout_ms: read_timeout_ms,
+          turn_timeout_ms: turn_timeout_ms
         },
         prompt,
         issue,
@@ -96,7 +136,19 @@ defmodule SymphonyElixir.Codex.AppServer do
         DynamicTool.execute(tool, arguments, dynamic_tool_binding, issue: issue)
       end)
 
-    case start_turn(port, thread_id, prompt, issue, workspace, approval_policy, turn_sandbox_policy) do
+    case start_turn(
+           port,
+           thread_id,
+           prompt,
+           issue,
+           %{
+             workspace: workspace,
+             approval_policy: approval_policy,
+             turn_sandbox_policy: turn_sandbox_policy
+           },
+           model_selection,
+           read_timeout_ms
+         ) do
       {:ok, turn_id} ->
         session_id = "#{thread_id}-#{turn_id}"
         Logger.info("Codex session started for #{issue_context(issue)} session_id=#{session_id}")
@@ -107,12 +159,23 @@ defmodule SymphonyElixir.Codex.AppServer do
           %{
             session_id: session_id,
             thread_id: thread_id,
-            turn_id: turn_id
+            turn_id: turn_id,
+            model_selection: model_selection,
+            model_selection_receipt_path: model_selection_receipt_path,
+            model_attestation_receipt_path: model_attestation_receipt_path,
+            model: model_event_value(model_selection),
+            thinking_level: reasoning_event_value(model_selection)
           },
           metadata
         )
 
-        case await_turn_completion(port, on_message, tool_executor, auto_approve_requests) do
+        case await_turn_completion(
+               port,
+               on_message,
+               tool_executor,
+               auto_approve_requests,
+               turn_timeout_ms
+             ) do
           {:ok, result} ->
             Logger.info("Codex session completed for #{issue_context(issue)} session_id=#{session_id}")
 
@@ -153,9 +216,14 @@ defmodule SymphonyElixir.Codex.AppServer do
     stop_port(port)
   end
 
-  defp validate_workspace_cwd(workspace, nil) when is_binary(workspace) do
+  defp validate_workspace_cwd(workspace, worker_host, _config_snapshot)
+       when is_binary(workspace) and is_binary(worker_host) do
+    validate_remote_workspace_cwd(workspace, worker_host)
+  end
+
+  defp validate_workspace_cwd(workspace, nil, config_snapshot) when is_binary(workspace) do
     expanded_workspace = Path.expand(workspace)
-    expanded_root = Config.local_workspace_root()
+    expanded_root = Config.local_workspace_root(config_snapshot)
     expanded_root_prefix = expanded_root <> "/"
 
     with {:ok, canonical_workspace} <- PathSafety.canonicalize(expanded_workspace),
@@ -181,8 +249,7 @@ defmodule SymphonyElixir.Codex.AppServer do
     end
   end
 
-  defp validate_workspace_cwd(workspace, worker_host)
-       when is_binary(workspace) and is_binary(worker_host) do
+  defp validate_remote_workspace_cwd(workspace, worker_host) do
     cond do
       String.trim(workspace) == "" ->
         {:error, {:invalid_workspace_cwd, :empty_remote_workspace, worker_host}}
@@ -195,7 +262,7 @@ defmodule SymphonyElixir.Codex.AppServer do
     end
   end
 
-  defp start_port(workspace, nil, dynamic_tool_binding) do
+  defp start_port(workspace, nil, dynamic_tool_binding, backend_command) do
     executable = System.find_executable("bash")
 
     if is_nil(executable) do
@@ -208,7 +275,10 @@ defmodule SymphonyElixir.Codex.AppServer do
             :binary,
             :exit_status,
             :stderr_to_stdout,
-            args: [~c"-lc", String.to_charlist(local_launch_command(dynamic_tool_binding))],
+            args: [
+              ~c"-lc",
+              String.to_charlist(local_launch_command(dynamic_tool_binding, backend_command))
+            ],
             cd: String.to_charlist(workspace),
             env: tracker_secret_port_env(dynamic_tool_binding),
             line: @port_line_bytes
@@ -219,25 +289,29 @@ defmodule SymphonyElixir.Codex.AppServer do
     end
   end
 
-  defp start_port(workspace, worker_host, dynamic_tool_binding) when is_binary(worker_host) do
-    remote_command = remote_launch_command(workspace, dynamic_tool_binding)
+  defp start_port(workspace, worker_host, dynamic_tool_binding, backend_command)
+       when is_binary(worker_host) do
+    remote_command = remote_launch_command(workspace, dynamic_tool_binding, backend_command)
     SSH.start_port(worker_host, remote_command, line: @port_line_bytes)
   end
 
-  defp local_launch_command(dynamic_tool_binding) do
+  defp local_launch_command(dynamic_tool_binding, backend_command) do
     [
       tracker_secret_unset_command(dynamic_tool_binding),
-      "exec #{Config.settings!().codex.command}"
+      "unset SYMPHONY_MODEL_CATALOG_SHA256_PIN SYMPHONY_MODEL_POLICY_SHA256_PIN",
+      "exec #{backend_command}"
     ]
     |> Enum.reject(&is_nil/1)
     |> Enum.join(" && ")
   end
 
-  defp remote_launch_command(workspace, dynamic_tool_binding) when is_binary(workspace) do
+  defp remote_launch_command(workspace, dynamic_tool_binding, backend_command)
+       when is_binary(workspace) do
     [
       "cd #{shell_escape(workspace)}",
       tracker_secret_unset_command(dynamic_tool_binding),
-      "exec #{Config.settings!().codex.command}"
+      "unset SYMPHONY_MODEL_CATALOG_SHA256_PIN SYMPHONY_MODEL_POLICY_SHA256_PIN",
+      "exec #{backend_command}"
     ]
     |> Enum.reject(&is_nil/1)
     |> Enum.join(" && ")
@@ -278,7 +352,7 @@ defmodule SymphonyElixir.Codex.AppServer do
     end
   end
 
-  defp send_initialize(port) do
+  defp send_initialize(port, read_timeout_ms) do
     payload = %{
       "method" => "initialize",
       "id" => @initialize_id,
@@ -296,24 +370,47 @@ defmodule SymphonyElixir.Codex.AppServer do
 
     send_message(port, payload)
 
-    with {:ok, _} <- await_response(port, @initialize_id) do
+    with {:ok, _} <- await_response(port, @initialize_id, read_timeout_ms) do
       send_message(port, %{"method" => "initialized", "params" => %{}})
       :ok
     end
   end
 
-  defp session_policies(workspace, nil) do
-    Config.codex_runtime_settings(workspace)
+  defp session_policies(config_snapshot, workspace, worker_host) do
+    opts = if is_binary(worker_host), do: [remote: true], else: []
+
+    with {:ok, turn_sandbox_policy} <-
+           Schema.resolve_runtime_turn_sandbox_policy(config_snapshot, workspace, opts) do
+      {:ok,
+       %{
+         approval_policy: config_snapshot.codex.approval_policy,
+         thread_sandbox: config_snapshot.codex.thread_sandbox,
+         turn_sandbox_policy: turn_sandbox_policy
+       }}
+    end
   end
 
-  defp session_policies(workspace, worker_host) when is_binary(worker_host) do
-    Config.codex_runtime_settings(workspace, remote: true)
-  end
+  defp do_start_session(
+         port,
+         workspace,
+         session_policies,
+         dynamic_tool_binding,
+         model_selection,
+         read_timeout_ms
+       ) do
+    case send_initialize(port, read_timeout_ms) do
+      :ok ->
+        start_thread(
+          port,
+          workspace,
+          session_policies,
+          dynamic_tool_binding,
+          model_selection,
+          read_timeout_ms
+        )
 
-  defp do_start_session(port, workspace, session_policies, dynamic_tool_binding) do
-    case send_initialize(port) do
-      :ok -> start_thread(port, workspace, session_policies, dynamic_tool_binding)
-      {:error, reason} -> {:error, reason}
+      {:error, reason} ->
+        {:error, reason}
     end
   end
 
@@ -321,23 +418,32 @@ defmodule SymphonyElixir.Codex.AppServer do
          port,
          workspace,
          %{approval_policy: approval_policy, thread_sandbox: thread_sandbox},
-         dynamic_tool_binding
+         dynamic_tool_binding,
+         model_selection,
+         read_timeout_ms
        ) do
-    send_message(port, %{
-      "method" => "thread/start",
-      "id" => @thread_start_id,
-      "params" => %{
+    params =
+      %{
         "approvalPolicy" => approval_policy,
         "sandbox" => thread_sandbox,
         "cwd" => workspace,
         "dynamicTools" => dynamic_tool_binding.tool_specs
       }
+      |> put_model_selection(model_selection, :thread)
+
+    send_message(port, %{
+      "method" => "thread/start",
+      "id" => @thread_start_id,
+      "params" => params
     })
 
-    case await_response(port, @thread_start_id) do
-      {:ok, %{"thread" => thread_payload}} ->
-        case thread_payload do
-          %{"id" => thread_id} -> {:ok, thread_id}
+    case await_response(port, @thread_start_id, read_timeout_ms) do
+      {:ok, %{"thread" => thread_payload} = response} ->
+        with %{"id" => thread_id} when is_binary(thread_id) <- thread_payload,
+             {:ok, actual_selection} <- validate_effective_model_selection(response, model_selection) do
+          {:ok, {thread_id, actual_selection}}
+        else
+          {:error, _reason} = error -> error
           _ -> {:error, {:invalid_thread_payload, thread_payload}}
         end
 
@@ -346,11 +452,21 @@ defmodule SymphonyElixir.Codex.AppServer do
     end
   end
 
-  defp start_turn(port, thread_id, prompt, issue, workspace, approval_policy, turn_sandbox_policy) do
-    send_message(port, %{
-      "method" => "turn/start",
-      "id" => @turn_start_id,
-      "params" => %{
+  defp start_turn(
+         port,
+         thread_id,
+         prompt,
+         issue,
+         %{
+           workspace: workspace,
+           approval_policy: approval_policy,
+           turn_sandbox_policy: turn_sandbox_policy
+         },
+         model_selection,
+         read_timeout_ms
+       ) do
+    params =
+      %{
         "threadId" => thread_id,
         "input" => [
           %{
@@ -363,19 +479,89 @@ defmodule SymphonyElixir.Codex.AppServer do
         "approvalPolicy" => approval_policy,
         "sandboxPolicy" => turn_sandbox_policy
       }
+      |> put_model_selection(model_selection, :turn)
+
+    send_message(port, %{
+      "method" => "turn/start",
+      "id" => @turn_start_id,
+      "params" => params
     })
 
-    case await_response(port, @turn_start_id) do
+    case await_response(port, @turn_start_id, read_timeout_ms) do
       {:ok, %{"turn" => %{"id" => turn_id}}} -> {:ok, turn_id}
       other -> other
     end
   end
 
-  defp await_turn_completion(port, on_message, tool_executor, auto_approve_requests) do
+  defp put_model_selection(params, nil, _phase), do: params
+
+  defp put_model_selection(
+         params,
+         %{provider: provider, model: model, reasoning: reasoning},
+         :thread
+       ) do
+    params
+    |> Map.put("model", model)
+    |> Map.put("modelProvider", provider)
+    |> Map.put("config", %{"model_reasoning_effort" => reasoning})
+  end
+
+  defp put_model_selection(params, %{model: model, reasoning: reasoning}, :turn) do
+    params
+    |> Map.put("model", model)
+    |> Map.put("effort", reasoning)
+  end
+
+  defp validate_effective_model_selection(_response, nil), do: {:ok, nil}
+
+  defp validate_effective_model_selection(
+         response,
+         %{provider: provider, model: model, reasoning: reasoning} = selection
+       ) do
+    actual = %{
+      provider: Map.get(response, "modelProvider"),
+      model: Map.get(response, "model"),
+      reasoning: Map.get(response, "reasoningEffort")
+    }
+
+    if actual == %{provider: provider, model: model, reasoning: reasoning} do
+      {:ok, actual}
+    else
+      {:error, {:model_selection_mismatch, selection, actual}}
+    end
+  end
+
+  defp codex_attested_runtime(metadata, session_policies, config_snapshot) do
+    %{
+      command: Map.get(metadata, :backend_command),
+      approval_policy: session_policies.approval_policy,
+      thread_sandbox: session_policies.thread_sandbox,
+      turn_sandbox_policy: session_policies.turn_sandbox_policy,
+      read_timeout_ms: config_snapshot.codex.read_timeout_ms,
+      turn_timeout_ms: config_snapshot.codex.turn_timeout_ms
+    }
+  end
+
+  defp model_event_value(nil), do: nil
+
+  defp model_event_value(%{provider: provider, model: model}) do
+    %{"provider" => provider, "id" => model}
+  end
+
+  defp reasoning_event_value(nil), do: nil
+  defp reasoning_event_value(%{reasoning: reasoning}), do: reasoning
+
+  defp await_turn_completion(
+         port,
+         on_message,
+         tool_executor,
+         auto_approve_requests,
+         turn_timeout_ms
+       ) do
     receive_loop(
       port,
       on_message,
-      Config.settings!().codex.turn_timeout_ms,
+      turn_timeout_ms,
       "",
       tool_executor,
       auto_approve_requests
@@ -898,8 +1084,8 @@ defmodule SymphonyElixir.Codex.AppServer do
     String.starts_with?(normalized_label, "approve") or String.starts_with?(normalized_label, "allow")
   end
 
-  defp await_response(port, request_id) do
-    with_timeout_response(port, request_id, Config.settings!().codex.read_timeout_ms, "")
+  defp await_response(port, request_id, read_timeout_ms) do
+    with_timeout_response(port, request_id, read_timeout_ms, "")
   end
 
   defp with_timeout_response(port, request_id, timeout_ms, pending_line) do

@@ -3,8 +3,11 @@ defmodule SymphonyElixir.Config do
   Runtime configuration loaded from `WORKFLOW.md`.
   """
 
-  alias SymphonyElixir.{Config.Schema, Tracker}
+  alias SymphonyElixir.{Config.Schema, ModelPolicy, Tracker}
   alias SymphonyElixir.{Workflow, WorkflowStore}
+
+  @model_catalog_sha256_pin_env "SYMPHONY_MODEL_CATALOG_SHA256_PIN"
+  @model_policy_sha256_pin_env "SYMPHONY_MODEL_POLICY_SHA256_PIN"
 
   @default_prompt_template """
   You are working on an issue from the configured tracker.
@@ -40,6 +43,16 @@ defmodule SymphonyElixir.Config do
       {:error, reason} ->
         raise ArgumentError, message: format_config_error(reason)
     end
+  end
+
+  @spec model_catalog_sha256_pin() :: String.t() | nil
+  def model_catalog_sha256_pin do
+    System.get_env(@model_catalog_sha256_pin_env)
+  end
+
+  @spec model_policy_sha256_pin() :: String.t() | nil
+  def model_policy_sha256_pin do
+    System.get_env(@model_policy_sha256_pin_env)
   end
 
   @spec max_concurrent_agents_for_state(term()) :: pos_integer()
@@ -87,9 +100,13 @@ defmodule SymphonyElixir.Config do
 
   @doc false
   @spec local_workspace_root() :: Path.t()
-  def local_workspace_root do
+  def local_workspace_root, do: local_workspace_root(settings!())
+
+  @doc false
+  @spec local_workspace_root(Schema.t()) :: Path.t()
+  def local_workspace_root(settings) do
     workflow_dir = Workflow.workflow_file_path() |> Path.expand() |> Path.dirname()
-    Path.expand(settings!().workspace.root, workflow_dir)
+    Path.expand(settings.workspace.root, workflow_dir)
   end
 
   @spec validate!() :: :ok | {:error, term()}
@@ -114,8 +131,8 @@ defmodule SymphonyElixir.Config do
   end
 
   @doc false
-  @spec validate_settings(Schema.t()) :: :ok | {:error, term()}
-  def validate_settings(settings) do
+  @spec validated_settings(Schema.t()) :: {:ok, Schema.t()} | {:error, term()}
+  def validated_settings(settings) do
     cond do
       is_nil(settings.tracker.kind) ->
         {:error, :missing_tracker_kind}
@@ -124,7 +141,19 @@ defmodule SymphonyElixir.Config do
         {:error, {:unsupported_backend_worker_hosts, :pi}}
 
       true ->
-        Tracker.validate_config(settings.tracker)
+        with {:ok, settings} <- ModelPolicy.validated_settings(settings),
+             :ok <- Tracker.validate_config(settings.tracker) do
+          {:ok, settings}
+        end
+    end
+  end
+
+  @doc false
+  @spec validate_settings(Schema.t()) :: :ok | {:error, term()}
+  def validate_settings(settings) do
+    case validated_settings(settings) do
+      {:ok, _settings} -> :ok
+      {:error, reason} -> {:error, reason}
     end
   end
 

@@ -173,6 +173,103 @@ defmodule SymphonyElixir.Config.Schema do
     end
   end
 
+  defmodule ModelPolicy do
+    @moduledoc false
+    use Ecto.Schema
+    import Ecto.Changeset
+
+    alias SymphonyElixir.Config.Schema
+
+    @primary_key false
+    embedded_schema do
+      field(:enabled, :boolean, default: false)
+      field(:catalog_path, :string)
+      field(:catalog_sha256, :string)
+      field(:baseline_tier, :string, default: "baseline")
+      field(:escalation_tier, :string, default: "escalation")
+      field(:baseline_states, {:array, :string}, default: ["todo", "in progress"])
+      field(:promotion_states, {:array, :string}, default: ["rework"])
+      field(:catalog, :map, virtual: true)
+      field(:catalog_snapshot_sha256, :string, virtual: true)
+    end
+
+    @spec changeset(%__MODULE__{}, map()) :: Ecto.Changeset.t()
+    def changeset(schema, attrs) do
+      schema
+      |> cast(
+        attrs,
+        [
+          :enabled,
+          :catalog_path,
+          :catalog_sha256,
+          :baseline_tier,
+          :escalation_tier,
+          :baseline_states,
+          :promotion_states
+        ],
+        empty_values: []
+      )
+      |> validate_required_when_enabled()
+      |> validate_format(:catalog_sha256, ~r/^[a-f0-9]{64}$/)
+      |> validate_change(:baseline_tier, &validate_non_blank/2)
+      |> validate_change(:escalation_tier, &validate_non_blank/2)
+      |> update_change(:baseline_states, &normalize_states/1)
+      |> update_change(:promotion_states, &normalize_states/1)
+      |> validate_state_mapping()
+    end
+
+    defp validate_required_when_enabled(changeset) do
+      if get_field(changeset, :enabled) do
+        validate_required(changeset, [
+          :catalog_path,
+          :catalog_sha256,
+          :baseline_tier,
+          :escalation_tier,
+          :baseline_states,
+          :promotion_states
+        ])
+      else
+        changeset
+      end
+    end
+
+    defp normalize_states(states) do
+      states
+      |> Enum.map(&Schema.normalize_issue_state/1)
+      |> Enum.reject(&(&1 == ""))
+      |> Enum.uniq()
+    end
+
+    defp validate_state_mapping(changeset) do
+      baseline_states = get_field(changeset, :baseline_states) || []
+      promotion_states = get_field(changeset, :promotion_states) || []
+
+      changeset =
+        if get_field(changeset, :enabled) and baseline_states == [] do
+          add_error(changeset, :baseline_states, "must include at least one state")
+        else
+          changeset
+        end
+
+      changeset =
+        if get_field(changeset, :enabled) and promotion_states == [] do
+          add_error(changeset, :promotion_states, "must include at least one state")
+        else
+          changeset
+        end
+
+      if MapSet.disjoint?(MapSet.new(baseline_states), MapSet.new(promotion_states)) do
+        changeset
+      else
+        add_error(changeset, :promotion_states, "must not overlap baseline_states")
+      end
+    end
+
+    defp validate_non_blank(field, value) do
+      if is_binary(value) and String.trim(value) != "", do: [], else: [{field, "can't be blank"}]
+    end
+  end
+
   defmodule Pi do
     @moduledoc false
     use Ecto.Schema
@@ -322,6 +419,7 @@ defmodule SymphonyElixir.Config.Schema do
     embeds_one(:workspace, Workspace, on_replace: :update, defaults_to_struct: true)
     embeds_one(:worker, Worker, on_replace: :update, defaults_to_struct: true)
     embeds_one(:agent, Agent, on_replace: :update, defaults_to_struct: true)
+    embeds_one(:model_policy, ModelPolicy, on_replace: :update, defaults_to_struct: true)
     embeds_one(:pi, Pi, on_replace: :update, defaults_to_struct: true)
     embeds_one(:codex, Codex, on_replace: :update, defaults_to_struct: true)
     embeds_one(:hooks, Hooks, on_replace: :update, defaults_to_struct: true)
@@ -417,6 +515,7 @@ defmodule SymphonyElixir.Config.Schema do
     |> cast_embed(:workspace, with: &Workspace.changeset/2)
     |> cast_embed(:worker, with: &Worker.changeset/2)
     |> cast_embed(:agent, with: &Agent.changeset/2)
+    |> cast_embed(:model_policy, with: &ModelPolicy.changeset/2)
     |> cast_embed(:pi, with: &Pi.changeset/2)
     |> cast_embed(:codex, with: &Codex.changeset/2)
     |> cast_embed(:hooks, with: &Hooks.changeset/2)

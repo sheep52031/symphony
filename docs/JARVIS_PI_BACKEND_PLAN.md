@@ -67,6 +67,10 @@ PiAgent use also include macOS. The backend therefore follows these host rules:
 - The orchestrator snapshots the selected backend into each new running attempt and passes that
   value to `AgentRunner`; an in-flight attempt does not follow a later workflow reload. Running,
   blocked, and retry snapshots preserve backend and receipt identity when available.
+- When entitlement policy is enabled, the orchestrator resolves the state-to-tier mapping, checks the
+  host evidence boundary, and writes the controller-owned selection receipt before creating the
+  worker or running hooks. Codex and Pi both attest their effective provider/model/reasoning tuple
+  and persist the backend-attestation receipt before the first turn.
 - Pi turn completion, typed failure, timeout/abort, and orchestrator cancellation write bounded
   JSON receipts. Pi receipts include the native session, effective model and thinking level,
   backend PID, final/last assistant text, stats, and a bounded stderr tail. Reconciliation now
@@ -77,7 +81,8 @@ PiAgent use also include macOS. The backend therefore follows these host rules:
   `127.0.0.1` listener, binds one adapter/settings/tool-spec snapshot and normalized issue, and
   executes adapter tools inside Symphony. The generated mode-`0600` Pi extension deletes bridge
   bootstrap values from `process.env` immediately after registration.
-- Pi launch is an explicit supported isolation boundary: Symphony sets workspace-owned `0700`
+- Policy-enabled Pi launch is an explicit Linux/WSL-only isolation boundary: Symphony sets
+  workspace-owned `0700`
   `PI_CODING_AGENT_DIR`/`PI_CODING_AGENT_SESSION_DIR`, appends `--session-dir` and Pi's
   `--no-extensions`, `--no-skills`, `--no-themes`, `--no-prompt-templates`, `--no-context-files`,
   and `--no-approve` controls, scrubs credential-like inherited environment names, and explicitly
@@ -204,7 +209,11 @@ worker only:
 ## Non-goals
 
 - no second scheduler, queue, control plane, tracker replica, or retry/reviewer controller
-- no provider model registry or credential broker
+- no provider-discovery-driven entitlement registry or credential broker; the optional hash-pinned
+  owner catalog is workflow policy and cannot turn discovered models into entitlements
+- policy-enabled Pi is not a portable macOS feature: it requires a Linux/WSL `bwrap` mount/PID
+  boundary. Hosts without that support fail closed before worker creation; use Codex or a separately
+  provisioned OS/container boundary instead.
 - no automatic DeepSeek backend; DSH remains explicit single-ticket takeover only
 - no Eureka code or MemoryBank/Cognee code in this repository
 - no Pi-specific PR/merge/dashboard automation copied from `tmustier/pi-symphony`

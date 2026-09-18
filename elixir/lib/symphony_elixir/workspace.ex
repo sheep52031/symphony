@@ -5,6 +5,7 @@ defmodule SymphonyElixir.Workspace do
 
   require Logger
   alias SymphonyElixir.{Config, PathSafety, SSH}
+  alias SymphonyElixir.Config.Schema
 
   @remote_workspace_marker "__SYMPHONY_WORKSPACE__"
 
@@ -12,21 +13,26 @@ defmodule SymphonyElixir.Workspace do
 
   @spec create_for_issue(map() | String.t() | nil, worker_host()) ::
           {:ok, Path.t()} | {:error, term()}
-  def create_for_issue(issue_or_identifier, worker_host \\ nil) do
+  def create_for_issue(issue_or_identifier, worker_host \\ nil),
+    do: create_for_issue(issue_or_identifier, worker_host, Config.settings!())
+
+  @spec create_for_issue(map() | String.t() | nil, worker_host(), Schema.t()) ::
+          {:ok, Path.t()} | {:error, term()}
+  def create_for_issue(issue_or_identifier, worker_host, %Schema{} = settings) do
     issue_context = issue_context(issue_or_identifier)
 
     try do
       safe_id = workspace_key(issue_or_identifier)
 
-      with {:ok, workspace} <- workspace_path_for_issue(safe_id, worker_host),
-           :ok <- validate_workspace_path(workspace, worker_host),
-           {:ok, workspace, created?} <- ensure_workspace(workspace, worker_host) do
-        case maybe_run_after_create_hook(workspace, issue_context, created?, worker_host) do
+      with {:ok, workspace} <- workspace_path_for_issue(safe_id, worker_host, settings),
+           :ok <- validate_workspace_path(workspace, worker_host, settings),
+           {:ok, workspace, created?} <- ensure_workspace(workspace, worker_host, settings) do
+        case maybe_run_after_create_hook(workspace, issue_context, created?, worker_host, settings) do
           :ok ->
             {:ok, workspace}
 
           {:error, _reason} = error ->
-            cleanup_failed_new_workspace(workspace, created?, worker_host)
+            cleanup_failed_new_workspace(workspace, created?, worker_host, settings)
             error
         end
       end
@@ -37,7 +43,7 @@ defmodule SymphonyElixir.Workspace do
     end
   end
 
-  defp ensure_workspace(workspace, nil) do
+  defp ensure_workspace(workspace, nil, _settings) do
     cond do
       File.dir?(workspace) ->
         {:ok, workspace, false}
@@ -51,7 +57,7 @@ defmodule SymphonyElixir.Workspace do
     end
   end
 
-  defp ensure_workspace(workspace, worker_host) when is_binary(worker_host) do
+  defp ensure_workspace(workspace, worker_host, settings) when is_binary(worker_host) do
     script =
       [
         "set -eu",
@@ -72,7 +78,7 @@ defmodule SymphonyElixir.Workspace do
       |> Enum.reject(&(&1 == ""))
       |> Enum.join("\n")
 
-    case run_remote_command(worker_host, script, Config.settings!().hooks.timeout_ms) do
+    case run_remote_command(worker_host, script, settings.hooks.timeout_ms) do
       {:ok, {output, 0}} ->
         parse_remote_workspace_output(output)
 
@@ -218,42 +224,57 @@ defmodule SymphonyElixir.Workspace do
 
   @spec run_before_run_hook(Path.t(), map() | String.t() | nil, worker_host()) ::
           :ok | {:error, term()}
-  def run_before_run_hook(workspace, issue_or_identifier, worker_host \\ nil) when is_binary(workspace) do
+  def run_before_run_hook(workspace, issue_or_identifier, worker_host \\ nil) when is_binary(workspace),
+    do: run_before_run_hook(workspace, issue_or_identifier, worker_host, Config.settings!())
+
+  @spec run_before_run_hook(Path.t(), map() | String.t() | nil, worker_host(), Schema.t()) ::
+          :ok | {:error, term()}
+  def run_before_run_hook(workspace, issue_or_identifier, worker_host, %Schema{} = settings)
+      when is_binary(workspace) do
     issue_context = issue_context(issue_or_identifier)
-    hooks = Config.settings!().hooks
+    hooks = settings.hooks
 
     case hooks.before_run do
       nil ->
         :ok
 
       command ->
-        run_hook(command, workspace, issue_context, "before_run", worker_host)
+        run_hook(command, workspace, issue_context, "before_run", worker_host, settings)
     end
   end
 
   @spec run_after_run_hook(Path.t(), map() | String.t() | nil, worker_host()) :: :ok
-  def run_after_run_hook(workspace, issue_or_identifier, worker_host \\ nil) when is_binary(workspace) do
+  def run_after_run_hook(workspace, issue_or_identifier, worker_host \\ nil) when is_binary(workspace),
+    do: run_after_run_hook(workspace, issue_or_identifier, worker_host, Config.settings!())
+
+  @spec run_after_run_hook(Path.t(), map() | String.t() | nil, worker_host(), Schema.t()) :: :ok
+  def run_after_run_hook(workspace, issue_or_identifier, worker_host, %Schema{} = settings)
+      when is_binary(workspace) do
     issue_context = issue_context(issue_or_identifier)
-    hooks = Config.settings!().hooks
+    hooks = settings.hooks
 
     case hooks.after_run do
       nil ->
         :ok
 
       command ->
-        run_hook(command, workspace, issue_context, "after_run", worker_host)
+        run_hook(command, workspace, issue_context, "after_run", worker_host, settings)
         |> ignore_hook_failure()
     end
   end
 
-  defp workspace_path_for_issue(safe_id, nil) when is_binary(safe_id) do
-    Config.local_workspace_root()
+  defp workspace_path_for_issue(safe_id, worker_host),
+    do: workspace_path_for_issue(safe_id, worker_host, Config.settings!())
+
+  defp workspace_path_for_issue(safe_id, nil, %Schema{} = settings) when is_binary(safe_id) do
+    Config.local_workspace_root(settings)
     |> Path.join(safe_id)
     |> PathSafety.canonicalize()
   end
 
-  defp workspace_path_for_issue(safe_id, worker_host) when is_binary(safe_id) and is_binary(worker_host) do
-    {:ok, Path.join(Config.settings!().workspace.root, safe_id)}
+  defp workspace_path_for_issue(safe_id, worker_host, %Schema{} = settings)
+       when is_binary(safe_id) and is_binary(worker_host) do
+    {:ok, Path.join(settings.workspace.root, safe_id)}
   end
 
   @doc """
@@ -286,8 +307,8 @@ defmodule SymphonyElixir.Workspace do
     |> binary_part(0, 16)
   end
 
-  defp maybe_run_after_create_hook(workspace, issue_context, created?, worker_host) do
-    hooks = Config.settings!().hooks
+  defp maybe_run_after_create_hook(workspace, issue_context, created?, worker_host, settings) do
+    hooks = settings.hooks
 
     case created? do
       true ->
@@ -296,7 +317,7 @@ defmodule SymphonyElixir.Workspace do
             :ok
 
           command ->
-            run_hook(command, workspace, issue_context, "after_create", worker_host)
+            run_hook(command, workspace, issue_context, "after_create", worker_host, settings)
         end
 
       false ->
@@ -304,9 +325,9 @@ defmodule SymphonyElixir.Workspace do
     end
   end
 
-  defp cleanup_failed_new_workspace(_workspace, false, _worker_host), do: :ok
+  defp cleanup_failed_new_workspace(_workspace, false, _worker_host, _settings), do: :ok
 
-  defp cleanup_failed_new_workspace(workspace, true, nil) do
+  defp cleanup_failed_new_workspace(workspace, true, nil, _settings) do
     case File.rm_rf(workspace) do
       {:ok, _removed} ->
         :ok
@@ -316,10 +337,10 @@ defmodule SymphonyElixir.Workspace do
     end
   end
 
-  defp cleanup_failed_new_workspace(workspace, true, worker_host) when is_binary(worker_host) do
+  defp cleanup_failed_new_workspace(workspace, true, worker_host, settings) when is_binary(worker_host) do
     script = [remote_shell_assign("workspace", workspace), "rm -rf \"$workspace\""] |> Enum.join("\n")
 
-    case run_remote_command(worker_host, script, Config.settings!().hooks.timeout_ms) do
+    case run_remote_command(worker_host, script, settings.hooks.timeout_ms) do
       {:ok, {_output, 0}} ->
         :ok
 
@@ -394,8 +415,11 @@ defmodule SymphonyElixir.Workspace do
   defp ignore_hook_failure(:ok), do: :ok
   defp ignore_hook_failure({:error, _reason}), do: :ok
 
-  defp run_hook(command, workspace, issue_context, hook_name, nil) do
-    timeout_ms = Config.settings!().hooks.timeout_ms
+  defp run_hook(command, workspace, issue_context, hook_name, worker_host),
+    do: run_hook(command, workspace, issue_context, hook_name, worker_host, Config.settings!())
+
+  defp run_hook(command, workspace, issue_context, hook_name, nil, settings) do
+    timeout_ms = settings.hooks.timeout_ms
 
     Logger.info("Running workspace hook hook=#{hook_name} #{issue_log_context(issue_context)} workspace=#{workspace} worker_host=local")
 
@@ -417,8 +441,9 @@ defmodule SymphonyElixir.Workspace do
     end
   end
 
-  defp run_hook(command, workspace, issue_context, hook_name, worker_host) when is_binary(worker_host) do
-    timeout_ms = Config.settings!().hooks.timeout_ms
+  defp run_hook(command, workspace, issue_context, hook_name, worker_host, settings)
+       when is_binary(worker_host) do
+    timeout_ms = settings.hooks.timeout_ms
 
     Logger.info("Running workspace hook hook=#{hook_name} #{issue_log_context(issue_context)} workspace=#{workspace} worker_host=#{worker_host}")
 
@@ -458,11 +483,14 @@ defmodule SymphonyElixir.Workspace do
     end
   end
 
-  defp validate_workspace_path(workspace, nil) when is_binary(workspace) do
-    validate_local_workspace_path(workspace, Config.local_workspace_root())
+  defp validate_workspace_path(workspace, worker_host),
+    do: validate_workspace_path(workspace, worker_host, Config.settings!())
+
+  defp validate_workspace_path(workspace, nil, settings) when is_binary(workspace) do
+    validate_local_workspace_path(workspace, Config.local_workspace_root(settings))
   end
 
-  defp validate_workspace_path(workspace, worker_host)
+  defp validate_workspace_path(workspace, worker_host, _settings)
        when is_binary(workspace) and is_binary(worker_host) do
     cond do
       String.trim(workspace) == "" ->
