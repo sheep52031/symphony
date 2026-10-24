@@ -88,10 +88,17 @@ if git_ws rev-parse --git-dir >/dev/null 2>&1; then
   HEAD_SHA="$(git_ws rev-parse HEAD 2>/dev/null || echo unborn)"
   BRANCH="$(git_ws rev-parse --abbrev-ref HEAD 2>/dev/null || true)"
   DIRTY="$(git_ws status --porcelain)"
-  if [ -z "$DIRTY" ]; then
-    add_fact clean_tree true "no uncommitted changes"
+  # The runtime writes its own bookkeeping into <workspace>/.symphony/, so that path is never the
+  # worker's uncommitted work. Counting it failed the gate on every attempt.
+  DIRTY_OWN="$(printf '%s' "$DIRTY" | awk 'substr($0,4) !~ /^\.symphony(\/|$)/')"
+  if [ -z "$DIRTY_OWN" ]; then
+    if [ -n "$DIRTY" ]; then
+      add_fact clean_tree true "no uncommitted changes (ignoring the runtime's own .symphony/)"
+    else
+      add_fact clean_tree true "no uncommitted changes"
+    fi
   else
-    add_fact clean_tree false "$(printf '%s\n' "$DIRTY" | wc -l | tr -d ' ') uncommitted path(s): $(printf '%s\n' "$DIRTY" | head -5 | tr '\n' ';')"
+    add_fact clean_tree false "$(printf '%s\n' "$DIRTY_OWN" | wc -l | tr -d ' ') uncommitted path(s): $(printf '%s\n' "$DIRTY_OWN" | head -5 | tr '\n' ';')"
   fi
   if UPSTREAM="$(git_ws rev-parse --abbrev-ref '@{u}' 2>/dev/null)"; then
     AHEAD="$(git_ws rev-list --count '@{u}..HEAD')"

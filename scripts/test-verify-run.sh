@@ -161,5 +161,25 @@ check "closed: verdict is fail" json_is CLOSED-7 .verdict fail
 check "closed: pr fact is not ok" json_is CLOSED-7 '.facts[] | select(.name == "pr") | .ok' false
 check "closed: issue moved to Rework" grep -q '"s":"s-rw"' "$FAKE_CURL_LOG"
 
+# --- 8. the runtime's own .symphony/ directory does not count as an uncommitted change -----------------------
+make_workspace runtime 'echo "1 test, 0 failures"; exit 0'
+mkdir -p "$TMP/ws/runtime/.symphony/minimax"
+echo runtime state >"$TMP/ws/runtime/.symphony/minimax/state.json"
+VERIFY_RUN_DRY=1 VERIFY_TEST_COMMAND="sh run-tests.sh" bash "$VERIFY" "$TMP/ws/runtime" RUNTIME-8 >"$TMP/runtime.out" 2>&1
+check "runtime: clean_tree is ok" json_is RUNTIME-8 '.facts[] | select(.name == "clean_tree") | .ok' true
+check "runtime: verdict is pass" json_is RUNTIME-8 .verdict pass
+check "runtime: detail mentions the ignored path" json_is RUNTIME-8 '.facts[] | select(.name == "clean_tree") | .detail | contains(".symphony")' true
+make_workspace mixed 'echo "1 test, 0 failures"; exit 0'
+mkdir -p "$TMP/ws/mixed/.symphony"
+echo runtime state >"$TMP/ws/mixed/.symphony/state.json"
+echo scratch >"$TMP/ws/mixed/real-change.txt"
+set +e
+VERIFY_RUN_DRY=1 VERIFY_TEST_COMMAND="sh run-tests.sh" bash "$VERIFY" "$TMP/ws/mixed" MIXED-8 >"$TMP/mixed.out" 2>&1
+mixed_rc=$?
+set -e
+check "mixed: exits 1" [ "$mixed_rc" = 1 ]
+check "mixed: clean_tree is not ok" json_is MIXED-8 '.facts[] | select(.name == "clean_tree") | .ok' false
+check "mixed: the real change is named" json_is MIXED-8 '.facts[] | select(.name == "clean_tree") | .detail | contains("real-change.txt")' true
+
 echo
 if [ "$failures" = 0 ]; then echo "all verify-run checks passed"; else echo "$failures check(s) failed"; exit 1; fi

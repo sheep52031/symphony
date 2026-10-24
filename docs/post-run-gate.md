@@ -30,7 +30,7 @@ The hook runs inside the worker's `after` block, so it also runs when the attemp
 
 | Fact | OK when | Notes |
 | --- | --- | --- |
-| `clean_tree` | `git status --porcelain` is empty | untracked files count |
+| `clean_tree` | `git status --porcelain` is empty | untracked files count; the runtime's own `.symphony/` directory is ignored |
 | `pushed` | upstream exists and `git rev-list @{u}..HEAD` is 0 | no upstream = unpushed |
 | `pr` | a PR exists for the branch, open or merged; a draft counts | `gh pr list --head <branch> --state all`; open PRs win; a closed PR fails; a draft PR passes but is reported as "not ready for review" and the Operator does not take it |
 | `ci` | `gh pr checks` has no failing check; none pending after `ci_wait_s` | no checks configured = ok |
