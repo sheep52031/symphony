@@ -114,5 +114,52 @@ check "live: Linear comment sent with signature" grep -q 'commentCreate.*Symphon
 check "live: issue moved to Rework" grep -q '"s":"s-rw"' "$FAKE_CURL_LOG"
 check "live: token never printed" bash -c '! grep -q lin_api_testtoken "$1" "$2"' _ "$TMP/live.out" "$TMP/runs/LIVE-4/verify.json"
 
+# --- 6. a draft PR passes the gate (no attempt burned) and is reported as not ready for review ------------------
+mkdir -p "$TMP/bin2"
+cat >"$TMP/bin2/gh" <<'EOF'
+#!/bin/sh
+case "$*" in
+  "pr list"*) echo '[{"number":43,"url":"https://github.com/o/r/pull/43","isDraft":true,"state":"OPEN"}]' ;;
+  "pr checks"*) echo '[]' ;;
+  *) echo "unexpected gh $*" >&2; exit 1 ;;
+esac
+EOF
+chmod +x "$TMP/bin2/gh"
+: >"$FAKE_CURL_LOG"
+set +e
+PATH="$TMP/bin2:$TMP/bin:$PATH" LINEAR_API_KEY=lin_api_testtoken123456 VERIFY_TEST_COMMAND="sh run-tests.sh" \
+  bash "$VERIFY" "$TMP/ws/good" DRAFT-6 >"$TMP/draft.out" 2>&1
+draft_rc=$?
+set -e
+check "draft: exits 0" [ "$draft_rc" = 0 ]
+check "draft: verdict is pass" json_is DRAFT-6 .verdict pass
+check "draft: pr fact is ok" json_is DRAFT-6 '.facts[] | select(.name == "pr") | .ok' true
+check "draft: detail says not ready for review" json_is DRAFT-6 '.facts[] | select(.name == "pr") | .detail | contains("not ready for review")' true
+check "draft: PR captured" json_is DRAFT-6 .pr.number 43
+check "draft: issue moved to Human Review" grep -q '"s":"s-hr"' "$FAKE_CURL_LOG"
+check "draft: comment is signed and says Human Review" grep -q 'Next state: Human Review' "$TMP/runs/DRAFT-6/comment.md"
+
+# --- 7. a closed PR fails the gate even when it was left as a draft ----------------------------------------------
+mkdir -p "$TMP/bin3"
+cat >"$TMP/bin3/gh" <<'EOF'
+#!/bin/sh
+case "$*" in
+  "pr list"*) echo '[{"number":44,"url":"https://github.com/o/r/pull/44","isDraft":true,"state":"CLOSED"}]' ;;
+  "pr checks"*) echo '[]' ;;
+  *) echo "unexpected gh $*" >&2; exit 1 ;;
+esac
+EOF
+chmod +x "$TMP/bin3/gh"
+: >"$FAKE_CURL_LOG"
+set +e
+PATH="$TMP/bin3:$TMP/bin:$PATH" LINEAR_API_KEY=lin_api_testtoken123456 VERIFY_TEST_COMMAND="sh run-tests.sh" \
+  bash "$VERIFY" "$TMP/ws/good" CLOSED-7 >"$TMP/closed.out" 2>&1
+closed_rc=$?
+set -e
+check "closed: exits 1" [ "$closed_rc" = 1 ]
+check "closed: verdict is fail" json_is CLOSED-7 .verdict fail
+check "closed: pr fact is not ok" json_is CLOSED-7 '.facts[] | select(.name == "pr") | .ok' false
+check "closed: issue moved to Rework" grep -q '"s":"s-rw"' "$FAKE_CURL_LOG"
+
 echo
 if [ "$failures" = 0 ]; then echo "all verify-run checks passed"; else echo "$failures check(s) failed"; exit 1; fi

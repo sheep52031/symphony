@@ -134,10 +134,14 @@ else
   else
     PR_NUM="$(jq -r .number <<<"$PR_JSON")"; PR_URL="$(jq -r .url <<<"$PR_JSON")"
     PR_STATE="$(jq -r .state <<<"$PR_JSON")"; PR_DRAFT="$(jq -r .isDraft <<<"$PR_JSON")"
-    if [ "$PR_DRAFT" = true ]; then
-      add_fact pr false "PR #$PR_NUM is a draft ($PR_URL)"
-    elif [ "$PR_STATE" = CLOSED ]; then
+    if [ "$PR_STATE" = CLOSED ]; then
       add_fact pr false "PR #$PR_NUM is closed without merge ($PR_URL)"
+    elif [ "$PR_DRAFT" = true ]; then
+      # A draft PR is still this branch's PR. Failing it here burned one attempt per try for every
+      # lane whose workflow tells workers to open a draft PR, until the issue ran out of attempts.
+      # The draft state stays visible in the comment and in verify.json; only the Operator, which
+      # merges, refuses to take a draft (see after-run.sh).
+      add_fact pr true "PR #$PR_NUM is a draft, not ready for review ($PR_URL)"
     else
       add_fact pr true "PR #$PR_NUM $PR_STATE ($PR_URL)"
     fi

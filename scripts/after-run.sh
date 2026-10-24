@@ -10,6 +10,7 @@
 # 2. Only a real (dry_run=false) `pass` with a PR starts the Operator: jarvis-personal scripts/operator/run.sh,
 #    detached (setsid + nohup) so the hook returns at once and the claude -p run does not count against
 #    hooks.timeout_ms. A fail verdict never starts it; the runtime already comments and moves the issue to Rework.
+#    A draft PR is a real PR for the verdict but not for the merge: the Operator only takes a non-draft PR.
 #
 # Exit status is always verify-run.sh's (0 pass, 1 fail, 2 error); Symphony discards it.
 #
@@ -39,7 +40,7 @@ issue="$(basename "$WORKSPACE" | sed -E 's/--[0-9a-f]{16}$//')"
 record="$VERIFY_RUNS_DIR/$issue/verify.json"
 [ -f "$record" ] || { echo "after-run: no $record, Operator not started" >&2; exit "$rc"; }
 
-pass="$(jq -r '(.verdict == "pass") and (.dry_run == false) and ((.pr.number // 0) > 0)' "$record" 2>/dev/null)"
+pass="$(jq -r '(.verdict == "pass") and (.dry_run == false) and ((.pr.number // 0) > 0) and (.pr.isDraft != true)' "$record" 2>/dev/null)"
 if [ "$pass" != true ]; then
   echo "after-run: $issue verdict is not a real pass with a PR, Operator not started" >&2
   exit "$rc"
